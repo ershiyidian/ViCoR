@@ -170,7 +170,12 @@ def _to_openai_tools(raw_schemas: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 
 def _compact_image_window(messages: list[dict[str, Any]], keep_recent: int = 3) -> list[dict[str, Any]]:
-    """Keep images in the initial observation and the latest `keep_recent` multimodal messages."""
+    """Strip historical reasoning_content and retain images only in initial + latest `keep_recent` turns."""
+    last_idx = len(messages) - 1
+    messages = [
+        ({k: v for k, v in m.items() if k != "reasoning_content"} if m.get("role") == "assistant" and i < last_idx - 1 else m)
+        for i, m in enumerate(messages)
+    ]
     img_indices = [
         idx
         for idx, msg in enumerate(messages)
