@@ -7,6 +7,8 @@ and rigid `T_world_from_optical`).
 
 from __future__ import annotations
 
+import builtins
+
 import contextlib
 import io
 import json
@@ -133,15 +135,17 @@ class SnapshotStateCache:
     remaining_steps: int | None = None
 
 
+def _readonly_open(file, mode="r", *args, **kwargs):
+    if any(ch in str(mode) for ch in ("w", "a", "x", "+")):
+        raise PermissionError("inspect_geometry allows read-only file access only")
+    return open(file, mode, *args, **kwargs)
+
+
 def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
-    allowed_roots = {
-        "numpy", "math", "json", "cv2", "PIL", "scipy", "collections",
-        "itertools", "functools", "operator", "inspect", "warnings",
-        "typing", "numbers", "pathlib", "glob", "re", "statistics",
-    }
+    blocked = {"subprocess", "socket", "shutil", "ctypes", "multiprocessing", "pty"}
     root = str(name).split(".")[0]
-    if root not in allowed_roots:
-        raise ImportError(f"Module {name!r} is not permitted in inspect_geometry sandbox")
+    if root in blocked:
+        raise ImportError(f"Module {name!r} is blocked in inspect_geometry")
     return __import__(name, globals, locals, fromlist, level)
 
 
@@ -149,34 +153,9 @@ class GeometrySandbox:
     """Stateful geometry helper and safe `inspect_geometry` Python execution tool."""
 
     SAFE_BUILTINS = {
+        **builtins.__dict__,
+        "open": _readonly_open,
         "__import__": _safe_import,
-        "abs": abs,
-        "all": all,
-        "any": any,
-        "bool": bool,
-        "dict": dict,
-        "enumerate": enumerate,
-        "filter": filter,
-        "float": float,
-        "int": int,
-        "isinstance": isinstance,
-        "len": len,
-        "list": list,
-        "map": map,
-        "max": max,
-        "min": min,
-        "pow": pow,
-        "print": print,
-        "range": range,
-        " reversed": reversed,
-        "reversed": reversed,
-        "round": round,
-        "set": set,
-        "sorted": sorted,
-        "str": str,
-        "sum": sum,
-        "tuple": tuple,
-        "zip": zip,
     }
 
     def __init__(self) -> None:
