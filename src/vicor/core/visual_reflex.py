@@ -21,6 +21,7 @@ import httpx
 import numpy as np
 from PIL import Image, ImageDraw
 
+from ..backends.api_slots import api_slot
 from .roles import resolve_semantic_action
 from .trigger_template import _detect as _ut_detect, _sig8 as _ut_sig8
 
@@ -29,7 +30,7 @@ COUNTERS = ('trigger_count', 'query_count', 'action_count', 'none_count',
             'escalate_count', 'error_count', 'stale_count')
 
 TRIGGER_CONTRACT = """Python code defining `async def run(api)` and calling `await api.run_rules(rules)`.
-Each rule matches a cropped image from `images` (or `"mode": "motion"` for moving objects) and uses a Python function `"prompt": decide` (`decide(target, player) -> str | None`) that returns `None` when out of range or a short instruction naming the single key/action to take:
+Each rule matches a cropped image from `images` (add `"mode": "appearance"` for 3D/lighting changes, or `"mode": "motion"` for moving objects) and uses a Python function `"prompt": decide` (`decide(target, player) -> str | None`) that returns `None` when out of range or a short instruction naming the single key/action to take:
 ```python
 def decide(target, player):
     if target["dx"] < -15 or target["dx"] > 220:
@@ -331,6 +332,8 @@ def _render_reflex_image(current, boxes, *, scene=False, meta=None):
     by_box = (meta or {}).get('by_box') or {}
     anc_meta = (meta or {}).get('anc')
     vis_mode = (meta or {}).get('vis_mode') or os.environ.get('VICOR_VIS_MODE', 'trail_ttc')
+    _raw_lead = (meta or {}).get('lead_s')
+    lead_s = 0.20 if _raw_lead is None else float(_raw_lead)
     if vis_mode == 'ghosting' and not scene:
         prevs = [p for p in ((meta or {}).get('rgb_hist') or ()) if isinstance(p, np.ndarray) and p.shape == current.shape]
         if len(prevs) >= 2:
@@ -345,8 +348,8 @@ def _render_reflex_image(current, boxes, *, scene=False, meta=None):
             g = by_box.get((int(bx), int(by), int(bw), int(bh)))
             if g:
                 vx, vy = float(g.get('vx', 0.0) or 0.0), float(g.get('vy', 0.0) or 0.0)
-                if math.hypot(vx, vy) >= 20.0:
-                    px, py = bx + 0.5 * bw + vx * 0.20, by + 0.5 * bh + vy * 0.20
+                if lead_s > 1e-3 and math.hypot(vx, vy) >= 20.0:
+                    px, py = bx + 0.5 * bw + vx * lead_s, by + 0.5 * bh + vy * lead_s
                     x0, y0 = min(x0, int(px - 0.5 * bw)), min(y0, int(py - 0.5 * bh))
                     x1, y1 = max(x1, int(px + 0.5 * bw)), max(y1, int(py + 0.5 * bh))
         if anc_meta and 'cx' in anc_meta and 'cy' in anc_meta:
@@ -361,7 +364,8 @@ def _render_reflex_image(current, boxes, *, scene=False, meta=None):
     pixels = current[top:bottom, left:right]
     image = pixels.copy()
     height, width = image.shape[:2]
-    max_width, max_height = (224, 140) if scene else (224, 224)
+    _crop_sz = int(os.environ.get('VICOR_REFLEX_CROP_SIZE', '168') or '168')
+    max_width, max_height = (224, 140) if scene else (_crop_sz, _crop_sz)
     scale = min(1, max_width/width, max_height/height)
     result = Image.fromarray(image)
     if scale < 1:
@@ -391,18 +395,19 @@ def _render_reflex_image(current, boxes, *, scene=False, meta=None):
                 for dt_back, col_b in ((0.16, (255, 140, 0)), (0.08, (255, 190, 0))):
                     bx_p, by_p = _to_pt(cx - vx * dt_back, cy - vy * dt_back)
                     draw.ellipse((bx_p-2, by_p-2, bx_p+2, by_p+2), fill=col_b)
-                px, py = cx + vx * 0.20, cy + vy * 0.20
-                scx, scy = _to_pt(cx, cy)
-                spx, spy = _to_pt(px, py)
-                px0, py0 = _to_pt(px - 0.5 * w, py - 0.5 * h)
-                px1, py1 = _to_pt(px + 0.5 * w, py + 0.5 * h)
-                draw.rectangle((px0, py0, max(px0, px1), max(py0, py1)), outline=(0, 220, 255), width=1)
-                draw.line((scx, scy, spx, spy), fill=(255, 230, 0), width=2)
-                ang = math.atan2(spy - scy, spx - scx)
-                for da in (2.6, -2.6):
-                    wx = round(spx + 6.0 * math.cos(ang + da))
-                    wy = round(spy + 6.0 * math.sin(ang + da))
-                    draw.line((spx, spy, wx, wy), fill=(255, 230, 0), width=2)
+                if lead_s > 1e-3:
+                    px, py = cx + vx * lead_s, cy + vy * lead_s
+                    scx, scy = _to_pt(cx, cy)
+                    spx, spy = _to_pt(px, py)
+                    px0, py0 = _to_pt(px - 0.5 * w, py - 0.5 * h)
+                    px1, py1 = _to_pt(px + 0.5 * w, py + 0.5 * h)
+                    draw.rectangle((px0, py0, max(px0, px1), max(py0, py1)), outline=(0, 220, 255), width=1)
+                    draw.line((scx, scy, spx, spy), fill=(255, 230, 0), width=2)
+                    ang = math.atan2(spy - scy, spx - scx)
+                    for da in (2.6, -2.6):
+                        wx = round(spx + 6.0 * math.cos(ang + da))
+                        wy = round(spy + 6.0 * math.sin(ang + da))
+                        draw.line((spx, spy, wx, wy), fill=(255, 230, 0), width=2)
         draw.rectangle((x0-2, y0-2, max(x0, x1)+2, max(y0, y1)+2),
                        outline=(220, 32, 32), width=2)
         draw.text((max(0, x0-2), max(0, y0-14)), str(index), fill=(255, 255, 255),
@@ -672,6 +677,7 @@ class _ProgramAPI:
                     med_vy = sorted(nz_vy)[len(nz_vy)//2] if nz_vy else prev_vy
                     rule_v[rname] = (0.5 * prev_vx + 0.5 * med_vx if prev_vx else med_vx,
                                      0.5 * prev_vy + 0.5 * med_vy if prev_vy else med_vy)
+                _lead_s = self._engine._lead_s() if hasattr(self, '_engine') and hasattr(self._engine, '_lead_s') else 0.20
                 for c in cands:
                     c['dx'], c['dy'] = c['cx'] - anc['cx'], c['cy'] - anc['cy']
                     vx_c = float(c.get('vx', 0.0) or 0.0)
@@ -679,10 +685,11 @@ class _ProgramAPI:
                     if abs(vx_c) < 1.0 and abs(vy_c) < 1.0 and rname in rule_v and (rule.get('dynamics') == 'moving' or float(c.get('motion', 0.0) or 0.0) >= 4.0):
                         vx_c, vy_c = rule_v[rname]
                         c['vx'], c['vy'] = round(vx_c, 1), round(vy_c, 1)
-                        c['pred_x'], c['pred_y'] = round(c['cx'] + vx_c * 0.20, 1), round(c['cy'] + vy_c * 0.20, 1)
-                    px_c = float(c.get('pred_x', c['cx'] + vx_c * 0.20))
-                    py_c = float(c.get('pred_y', c['cy'] + vy_c * 0.20))
+                    px_c = round(c['cx'] + vx_c * _lead_s, 1)
+                    py_c = round(c['cy'] + vy_c * _lead_s, 1)
+                    c['pred_x'], c['pred_y'] = px_c, py_c
                     c['pred_dx'], c['pred_dy'] = px_c - anc['cx'], py_c - anc['cy']
+                    c['lead_s'] = _lead_s
                     ttc_x = abs(c['dx'] / vx_c) if (abs(vx_c) > 15.0 and c['dx'] * vx_c < 0.0) else None
                     ttc_y = abs(c['dy'] / vy_c) if (abs(vy_c) > 15.0 and c['dy'] * vy_c < 0.0) else None
                     dist_c = math.hypot(c['dx'], c['dy'])
@@ -838,7 +845,11 @@ class _ProgramAPI:
                     f"Candidate {idx_g} [center=({g['cx']:.0f},{g['cy']:.0f}), "
                     f"dx={g['dx']:+.0f}, dy={g['dy']:+.0f}, "
                     f"vx={float(g.get('vx', 0.0)):+.0f}, vy={float(g.get('vy', 0.0)):+.0f}"
-                    + (f", pred_dx={g['pred_dx']:+.0f}, ttc={g['ttc']:.2f}s" if (vis_mode == 'trail_ttc' and g.get('ttc') is not None) else "")
+                    + (
+                        (f", pred_dx={g['pred_dx']:+.0f}, ttc={g['ttc']:.2f}s" if _lead_s > 1e-3 else f", ttc={g['ttc']:.2f}s")
+                        if (vis_mode == 'trail_ttc' and g.get('ttc') is not None)
+                        else ""
+                    )
                     + f"]: {g.get('_jev_prompt') or rname}"
                     for idx_g, g in enumerate(gated, 1)
                 ]
@@ -848,6 +859,7 @@ class _ProgramAPI:
                     'anc': anc if has_explicit_anc else None,
                     'space': rule.get('space', '2d'),
                     'vis_mode': vis_mode,
+                    'lead_s': _lead_s,
                     'rgb_hist': list(trk.get('rgb_hist', ()))[:-1] if vis_mode == 'ghosting' else None,
                 }
                 rx = await self.confirm(jev_guidance, [c['box'] for c in gated])
@@ -987,7 +999,36 @@ class VisualReflexEngine:
         self.episode_id = None
         self.recent_previews = deque(maxlen=32)
         self.best = None
-        self.http = httpx.AsyncClient(timeout=httpx.Timeout(connect=10, read=None, write=30, pool=10))
+        self._ema_rx_s = 0.0
+        self._last_infer_paused_s = 0.0
+        _rx_key = (os.environ.get("VICOR_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip()
+        _rx_hdrs = {"Authorization": f"Bearer {_rx_key}"} if _rx_key else {}
+        _extra_hdrs = os.environ.get("EXTRA_HTTP_HEADERS", "").strip()
+        if _extra_hdrs:
+            try:
+                _rx_hdrs.update(json.loads(_extra_hdrs))
+            except Exception:
+                pass
+        _rx_read_env = os.environ.get("REFLEX_HTTP_READ_TIMEOUT", "90").strip()
+        _rx_read_timeout = None if _rx_read_env.lower() in ("none", "0", "") else float(_rx_read_env)
+        self.http = httpx.AsyncClient(
+            timeout=httpx.Timeout(connect=10, read=_rx_read_timeout, write=30, pool=10),
+            headers=(_rx_hdrs or None),
+        )
+
+    def _lead_s(self):
+        if self.actions.clock_env is not None:
+            return 0.0
+        if os.environ.get('VICOR_ADAPTIVE_LEAD', '1').strip().lower() in ('0', 'false', 'no'):
+            return 0.20
+        if self.mode == 'pure-python':
+            return 0.20
+        _ttft_on = (
+            os.environ.get('REFLEX_PAUSE_TTFT', '').strip().lower() in ('1', 'true', 'yes')
+            or os.environ.get('PAUSE_TTFT', '').strip().lower() in ('1', 'true', 'yes')
+        )
+        _default_lead = 0.25 if _ttft_on else 0.60
+        return round(min(1.20, max(0.20, self._ema_rx_s if self._ema_rx_s > 0.0 else _default_lead)), 2)
 
     @staticmethod
     def _track(task, *groups):
@@ -1290,43 +1331,226 @@ class VisualReflexEngine:
         return index, action
 
     async def _infer(self, card, picture, boxes, transform, scene_picture):
+        self._last_infer_paused_s = 0.0
         controls = getattr(getattr(self.actions, 'validator', None), 'controls', None)
         allowed_keys = sorted(getattr(controls, 'allowed_keys', None) or ())
         allow_clicks = bool(getattr(controls, 'allow_clicks', False))
         allowed_parts = []
         if allowed_keys:
-            allowed_parts.append('Allowed keys: ' + ', '.join(allowed_keys) + ' (optional hold seconds, e.g. `1 Space` or `1 ArrowRight 0.35`)')
+            allowed_parts.append('Allowed keys: ' + ', '.join(allowed_keys) + ' (omit duration for a default short tap, e.g. `1 Space` or `1 ArrowRight`; add hold seconds only when explicitly needed)')
         if allow_clicks:
             allowed_parts.append('Mouse allowed: `1 click <x> <y>` or `1 drag <x1> <y1> <x2> <y2>`')
         controls_desc = ' | '.join(allowed_parts) if allowed_parts else 'Output `<box_number> <action>`'
+        _overlay_desc = (
+            'red box = candidate; orange dots = recent motion trail; green circle = player/anchor; ttc = estimated seconds to contact'
+            if self.actions.clock_env is not None
+            else 'red box = candidate; yellow arrow & cyan box = latency-adjusted predicted position; green circle = player/anchor; ttc = estimated seconds to contact'
+        )
         prompt = (
             'You are playing a live video game. '
             'A helper script marked numbered box(es) (1..N) on the image and provided a suggested action below, '
             'but the script\'s suggestion is only a rough guess and may be wrong (wrong timing, wrong direction, obstacle still too far away, or a false alarm).\n'
-            'Look at the actual game image (red box = candidate; yellow arrow & cyan box = +0.2s motion trajectory; green circle = player/anchor; ttc = estimated seconds to contact) and decide flexibly:\n'
-            '1. If the boxed region is just background/UI, not a real obstacle/target, or no action should be taken right now, reply ONLY: `NONE`\n'
-            '2. If immediate action is needed, output the best action for what you see in the image. You may follow the script\'s suggestion when it fits the image, or change the key, hold duration, or reply `NONE` if the suggestion does not fit the actual scene.\n'
-            f'{controls_desc}\n'
-            'Reply with ONLY `NONE` or one line `<box_number> <action>` (for example `1 Space`, `1 ArrowRight 0.35`, or `1 click 400 300`). Do not output explanations.'
+            f'Look at the actual game image ({_overlay_desc}) and decide flexibly:\n' +
+            ('1. You MUST choose an action for one of the numbered candidates (do NOT reply NONE). Output the best action for what you see in the image.\n'
+             f'{controls_desc}\n'
+             'Reply with ONLY one line `<box_number> <action>` (for example `1 Space`, `1 ArrowRight`, or `1 click 400 300`). Do not output explanations.'
+             if os.environ.get('VICOR_DISABLE_NONE', '').strip().lower() in ('1', 'true', 'yes') else
+             '1. If the boxed region is just background/UI, not a real obstacle/target, or no action should be taken right now, reply ONLY: `NONE`\n'
+             '2. If immediate action is needed, output the best action for what you see in the image. You may follow the script\'s suggestion when it fits the image, or change the key, hold duration, or reply `NONE` if the suggestion does not fit the actual scene.\n'
+             f'{controls_desc}\n'
+             'Reply with ONLY `NONE` or one line `<box_number> <action>` (for example `1 Space`, `1 ArrowRight`, or `1 click 400 300`). Do not output explanations.')
         )
         content = [{'type': 'text', 'text': 'Script suggestion (may be inaccurate; judge flexibly from the image):\n' + card['memory_40w']},
                         {'type': 'image_url', 'image_url': {
                             'url': 'data:image/png;base64,' + base64.b64encode(picture).decode()}},
                         {'type': 'text', 'text': 'Your decision (`NONE` or `<box_number> <action>`):'}]
-        body = {'model': self.model, 'temperature': 0, 'max_tokens': 12,
-                'chat_template_kwargs': {'enable_thinking': False},
-                'messages': [{'role': 'system', 'content': prompt},
-                             {'role': 'user', 'content': content}]}
-        async with self.actions.inference():
-            for _attempt in range(120):
-                response = await self.http.post(self.endpoint, json=body)
-                if response.status_code not in (429, 502, 503, 504):
-                    break
-                await asyncio.sleep(0.10)
-            response.raise_for_status()
-            data = response.json()
-        raw = data['choices'][0]['message'].get('content')
+        _reflex_effort = os.environ.get('REFLEX_REASONING_EFFORT', 'none').strip() or 'none'
+        _reflex_thinking = (_reflex_effort != 'none')
+        _is_responses = self.endpoint.rstrip('/').endswith('/responses')
+        if _is_responses:
+            _b64_img = 'data:image/png;base64,' + base64.b64encode(picture).decode()
+            body = {
+                'model': self.model,
+                'instructions': prompt,
+                'input': [{'role': 'user', 'content': [
+                    {'type': 'input_text', 'text': 'Script suggestion (may be inaccurate; judge flexibly from the image):\n' + card['memory_40w']},
+                    {'type': 'input_image', 'image_url': _b64_img},
+                    {'type': 'input_text', 'text': 'Your decision (`NONE` or `<box_number> <action>`):'},
+                ]}],
+                'reasoning': {'effort': _reflex_effort},
+                'max_output_tokens': 256 if _reflex_thinking else 64,
+                'store': False,
+            }
+        else:
+            body = {'model': self.model, 'temperature': 0,
+                    'max_tokens': 256 if _reflex_thinking else 12,
+                    'reasoning_effort': _reflex_effort,
+                    'chat_template_kwargs': {'enable_thinking': _reflex_thinking},
+                    'messages': [{'role': 'system', 'content': prompt},
+                                 {'role': 'user', 'content': content}]}
+        _reflex_tier = os.environ.get('REFLEX_SERVICE_TIER', '').strip()
+        if _reflex_tier:
+            body['service_tier'] = _reflex_tier
+        _slot_dir = os.environ.get('API_SLOT_DIR', '').strip() or None
+        _slot_lim = int(os.environ.get('API_SLOT_LIMIT', '5').strip() or '5')
+        _pause_ttft = (
+            (os.environ.get('REFLEX_PAUSE_TTFT', '').strip().lower() in ('1', 'true', 'yes')
+             or os.environ.get('PAUSE_TTFT', '').strip().lower() in ('1', 'true', 'yes'))
+            and self.actions.clock_env is None
+            and self.actions.game_env is not None
+        )
+        if _pause_ttft:
+            body['stream'] = True
+            if not _is_responses:
+                body['stream_options'] = {'include_usage': True}
+            _transport_errors = 0
+            raw_parts = []
+            usage = None
+            timings = None
+            _paused_here = False
+            _resumed = False
+            _pause_started_at = None
+            _completed_ok = False
+            try:
+                for _attempt in range(120):
+                    raw_parts = []
+                    usage = None
+                    timings = None
+                    try:
+                        if not _paused_here and not _resumed:
+                            _paused_here = await self.actions.ttft_pause_enter()
+                            if _paused_here:
+                                _pause_started_at = time.monotonic()
+                        async with api_slot(_slot_dir, _slot_lim):
+                            async with self.http.stream('POST', self.endpoint, json=body) as response:
+                                if response.status_code in (429, 500, 502, 503, 504, 520, 522, 524):
+                                    await asyncio.sleep(min(0.5 + 0.25 * _attempt, 3.0))
+                                    continue
+                                response.raise_for_status()
+                                async for _line in response.aiter_lines():
+                                    _line = _line.strip()
+                                    if not _line.startswith('data:'):
+                                        continue
+                                    _payload = _line[5:].strip()
+                                    if _payload == '[DONE]':
+                                        break
+                                    try:
+                                        _chunk = json.loads(_payload)
+                                    except Exception:
+                                        continue
+                                    if _is_responses:
+                                        _etype = _chunk.get('type', '')
+                                        if not _resumed and _etype in ('response.output_text.delta', 'response.output_text.done', 'response.completed'):
+                                            if _paused_here:
+                                                await self.actions.ttft_pause_exit()
+                                                if _pause_started_at is not None:
+                                                    self._last_infer_paused_s += max(0.0, time.monotonic() - _pause_started_at)
+                                                    _pause_started_at = None
+                                            _resumed = True
+                                        if _etype == 'response.output_text.delta' and _chunk.get('delta'):
+                                            raw_parts.append(str(_chunk['delta']))
+                                        elif _etype == 'response.output_text.done' and not raw_parts and _chunk.get('text'):
+                                            raw_parts.append(str(_chunk['text']))
+                                        elif _etype == 'response.completed':
+                                            _resp_obj = _chunk.get('response') or {}
+                                            if not raw_parts:
+                                                for _item in (_resp_obj.get('output') or []):
+                                                    for _part in (_item.get('content') or []):
+                                                        if _part.get('type') in ('output_text', 'text') and _part.get('text'):
+                                                            raw_parts.append(str(_part['text']))
+                                            _u = _resp_obj.get('usage') or {}
+                                            if _u:
+                                                usage = {
+                                                    'prompt_tokens': _u.get('input_tokens', 0),
+                                                    'completion_tokens': _u.get('output_tokens', 0),
+                                                    'total_tokens': _u.get('total_tokens', 0),
+                                                    'prompt_tokens_details': _u.get('input_tokens_details') or {},
+                                                    'completion_tokens_details': _u.get('output_tokens_details') or {},
+                                                }
+                                    else:
+                                        if not _resumed:
+                                            if _paused_here:
+                                                await self.actions.ttft_pause_exit()
+                                                if _pause_started_at is not None:
+                                                    self._last_infer_paused_s += max(0.0, time.monotonic() - _pause_started_at)
+                                                    _pause_started_at = None
+                                            _resumed = True
+                                        if _chunk.get('usage'):
+                                            usage = _chunk['usage']
+                                        if _chunk.get('timings'):
+                                            timings = _chunk['timings']
+                                        _choices = _chunk.get('choices') or []
+                                        if _choices:
+                                            _delta = _choices[0].get('delta') or {}
+                                            _c = _delta.get('content')
+                                            if _c:
+                                                raw_parts.append(_c)
+                        _completed_ok = True
+                        break
+                    except httpx.TransportError:
+                        _transport_errors += 1
+                        if _transport_errors >= 8:
+                            raise
+                        await asyncio.sleep(min(0.5 * _transport_errors, 3.0))
+                        continue
+            finally:
+                if _paused_here and not _resumed:
+                    try:
+                        await asyncio.shield(asyncio.create_task(self.actions.ttft_pause_exit()))
+                    except BaseException:
+                        pass
+                    if _pause_started_at is not None:
+                        self._last_infer_paused_s += max(0.0, time.monotonic() - _pause_started_at)
+                        _pause_started_at = None
+                    _resumed = True
+            if not _completed_ok:
+                raise RuntimeError('Reflex streaming request exhausted retries without response')
+            raw = ''.join(raw_parts)
+            data = {'usage': usage, 'timings': timings}
+        else:
+            async with self.actions.inference():
+                _transport_errors = 0
+                response = None
+                for _attempt in range(120):
+                    try:
+                        async with api_slot(_slot_dir, _slot_lim):
+                            response = await self.http.post(self.endpoint, json=body)
+                    except httpx.TransportError:
+                        _transport_errors += 1
+                        if _transport_errors >= 8:
+                            raise
+                        await asyncio.sleep(min(0.5 * _transport_errors, 3.0))
+                        continue
+                    if response.status_code not in (429, 500, 502, 503, 504, 520, 522, 524):
+                        break
+                    await asyncio.sleep(min(0.5 + 0.25 * _attempt, 3.0))
+                response.raise_for_status()
+                data = response.json()
+            if _is_responses:
+                _texts = []
+                for _it in (data.get('output') or []):
+                    if _it.get('type') == 'message':
+                        for _pt in (_it.get('content') or []):
+                            if _pt.get('type') == 'output_text' and _pt.get('text'):
+                                _texts.append(_pt['text'])
+                raw = '\n'.join(_texts)
+                _u = data.get('usage') or {}
+                data = {'usage': {
+                    'prompt_tokens': _u.get('input_tokens', 0),
+                    'completion_tokens': _u.get('output_tokens', 0),
+                    'total_tokens': _u.get('total_tokens', 0),
+                    'prompt_tokens_details': {'cached_tokens': (_u.get('input_tokens_details') or {}).get('cached_tokens', 0)},
+                    'completion_tokens_details': _u.get('output_tokens_details') or {},
+                }}
+            else:
+                raw = data['choices'][0]['message'].get('content')
         index, action = self._parse_jev_decision(raw, boxes, card.get('memory_40w', ''))
+        if (os.environ.get('VICOR_DISABLE_NONE', '').strip().lower() in ('1', 'true', 'yes')
+                and (not index or action is None) and boxes):
+            # Force execution of script-suggested candidate 1 action when NONE abstention is disabled
+            _fb_act = self._parse_jev_action(card.get('memory_40w', ''))
+            if _fb_act is not None:
+                index, action = 1, _fb_act
         observation = {'candidate': index, 'box': tuple(boxes[index-1]), 'action': action} if (index and action is not None) else None
         return ('MATCH' if observation is not None else 'NONE'), raw, data.get('usage'), observation, data.get('timings')
 
@@ -1430,8 +1654,13 @@ class VisualReflexEngine:
                             observation=observation)
             reason = self._unavailable_reason(api, frame)
             matched = word == 'MATCH' and reason is None
-            game_latency = 0.0 if self.actions.clock_env is not None else latency
+            paused_s = float(getattr(self, '_last_infer_paused_s', 0.0) or 0.0)
+            unpaused_latency = max(0.0, latency - paused_s)
+            game_latency = 0.0 if self.actions.clock_env is not None else unpaused_latency
+            if self.mode != 'pure-python' and game_latency > 0.0:
+                self._ema_rx_s = game_latency if self._ema_rx_s <= 0.0 else (0.6 * self._ema_rx_s + 0.4 * game_latency)
             decision.update(output=word, inference_s=game_latency, wall_inference_s=latency,
+                            ttft_paused_s=paused_s,
                             action=decided_action, raw_output=raw,
                             confirmation_time_s=time.monotonic(),
                             finished_time_s=time.monotonic(), reason=reason or (None if matched else 'NONE'),
