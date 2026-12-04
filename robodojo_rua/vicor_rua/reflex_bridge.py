@@ -139,7 +139,7 @@ class ReflexSpec3D:
     z_grasp: float = 0.76
     approach_dz: float = 0.08
     lift_dz: float = 0.12
-    rpy: list[float] = field(default_factory=lambda: [3.14159, 0.0, 0.0])
+    rpy: list[float] = field(default_factory=lambda: [0.0, 1.5708, 0.0])
     open_m: float = 0.075
     grasp_steps: int = 6
     threshold: float = 0.35
@@ -265,7 +265,7 @@ class ReflexBridge3D:
             z_grasp=float(kwargs.get("z_grasp", 0.76)),
             approach_dz=float(kwargs.get("approach_dz", 0.08)),
             lift_dz=float(kwargs.get("lift_dz", 0.12)),
-            rpy=[float(v) for v in kwargs.get("rpy", [3.14159, 0.0, 0.0])],
+            rpy=[float(v) for v in kwargs.get("rpy", [0.0, 1.5708, 0.0])],
             open_m=float(kwargs.get("open_m", 0.075)),
             grasp_steps=int(kwargs.get("grasp_steps", 6)),
             threshold=float(kwargs.get("threshold", 0.35)),
@@ -383,7 +383,7 @@ class ReflexBridge3D:
             "temperature": 0.0,
             "chat_template_kwargs": {"enable_thinking": False},
         }
-        with httpx.Client(timeout=8.0) as client:
+        with httpx.Client(trust_env=False, timeout=8.0) as client:
             resp = client.post(f"{self.reflex_base_url}/chat/completions", headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()

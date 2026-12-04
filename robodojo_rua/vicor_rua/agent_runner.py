@@ -84,7 +84,7 @@ REFLEX_TOOL_SCHEMAS: list[dict[str, Any]] = [
                 "z_grasp": {"type": "number", "default": 0.76},
                 "approach_dz": {"type": "number", "default": 0.08},
                 "lift_dz": {"type": "number", "default": 0.12},
-                "rpy": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3},
+                "rpy": {"type": "array", "items": {"type": "number"}, "minItems": 3, "maxItems": 3, "description": "Grasp-site [roll,pitch,yaw] rad; top-down for ARX X5 is [0.0, 1.5708, yaw]."},
                 "open_m": {"type": "number", "default": 0.075},
                 "grasp_steps": {"type": "integer", "minimum": 1, "maximum": 12, "default": 6},
                 "threshold": {"type": "number", "default": 0.35},
@@ -276,9 +276,9 @@ class ViCoRRuaRunner:
             "tools": openai_tools,
             "tool_choice": "auto",
             "temperature": 0.2,
-            "max_tokens": 2048,
+            "max_tokens": 4096,
         }
-        with httpx.Client(timeout=120.0) as client:
+        with httpx.Client(trust_env=False, timeout=120.0) as client:
             resp = client.post(f"{self.config.main_base_url.rstrip('/')}/chat/completions", headers=headers, json=payload)
             resp.raise_for_status()
             data = resp.json()
@@ -293,9 +293,19 @@ class ViCoRRuaRunner:
         instruction: str,
     ) -> dict[str, Any]:
         """Run one full episode against any `uni_robot_agent.Session` or compatible mock surface."""
-        base_schemas = list(list_schemas_fn())
+        base_schemas = copy.deepcopy(list(list_schemas_fn()))
         extra_schemas = [INSPECT_GEOMETRY_SCHEMA]
         if self.config.mode in {"full", "pure-python"}:
+            for s in base_schemas:
+                if s.get("name") == "hold":
+                    s["description"] = (
+                        "Short settling pause ONLY (1..6 control steps). Do NOT use `hold` to wait for moving conveyor "
+                        "objects, demonstrators, or opponent turns — register a detector with `set_reflex` and monitor "
+                        "live frames with `watch_reflex` instead."
+                    )
+                    props = (s.get("input_schema") or {}).get("properties") or {}
+                    if "steps" in props:
+                        props["steps"]["maximum"] = 6
             extra_schemas.extend(REFLEX_TOOL_SCHEMAS)
         openai_tools = _to_openai_tools(base_schemas + extra_schemas)
         env_tool_names = {s["name"] for s in base_schemas}
@@ -385,8 +395,30 @@ class ViCoRRuaRunner:
                     if panel_png:
                         pending_images.append((f"reflex_panel:{targs['name']}", panel_png))
                     pending_images.extend(latest_watch_imgs)
+                elif tname == "hold" and self.config.mode in {"full", "pure-python"} and int(targs.get("steps", 1)) > 6:
+                    tool_res = {
+                        "call_ok": False,
+                        "error": (
+                            "hold(steps>6) is disabled in ViCoR reflex mode because blind multi-step holds miss moving targets. "
+                            "Call `set_reflex(...)` and `watch_reflex(name=..., max_ticks=40, hold_steps_per_tick=2)` to monitor live frames."
+                        ),
+                    }
                 elif tname in env_tool_names:
                     tool_res, imgs = dispatch_env_dict(tname, targs, is_initial=False)
+                    if (
+                        tname == "read_skill"
+                        and self.config.mode in {"full", "pure-python"}
+                        and "moving-target" in str(targs.get("path", ""))
+                        and isinstance(tool_res.get("content"), str)
+                    ):
+                        tool_res["content"] += (
+                            "\n\n## ViCoR Event-Triggered Reflex Override\n"
+                            "Instead of manual `hold` polling across VLM turns, register a visual reflex with "
+                            "`set_reflex(name=..., camera='head', mode='appearance'|'motion', roi=[x,y,w,h], "
+                            "reference_crop_box=[rx,ry,rw,rh], guidance_40w=..., action_type='STRIKE_GRASP', "
+                            "arm=..., z_grasp=..., rpy=[0.0, 1.5708, 0.0])` and call "
+                            "`watch_reflex(name=..., max_ticks=45, hold_steps_per_tick=3)`."
+                        )
                     pending_images.extend(imgs)
                     if tname in {"finish", "complete_task"} and tool_res.get("call_ok", True):
                         finished_called = True

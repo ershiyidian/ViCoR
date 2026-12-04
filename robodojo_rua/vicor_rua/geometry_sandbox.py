@@ -133,10 +133,23 @@ class SnapshotStateCache:
     remaining_steps: int | None = None
 
 
+def _safe_import(name, globals=None, locals=None, fromlist=(), level=0):
+    allowed_roots = {
+        "numpy", "math", "json", "cv2", "PIL", "scipy", "collections",
+        "itertools", "functools", "operator", "inspect", "warnings",
+        "typing", "numbers", "pathlib", "glob", "re", "statistics",
+    }
+    root = str(name).split(".")[0]
+    if root not in allowed_roots:
+        raise ImportError(f"Module {name!r} is not permitted in inspect_geometry sandbox")
+    return __import__(name, globals, locals, fromlist, level)
+
+
 class GeometrySandbox:
     """Stateful geometry helper and safe `inspect_geometry` Python execution tool."""
 
     SAFE_BUILTINS = {
+        "__import__": _safe_import,
         "abs": abs,
         "all": all,
         "any": any,
@@ -255,11 +268,10 @@ class GeometrySandbox:
             "triangulate_uv": self.triangulate,
             "fit_plane": fit_plane,
         }
-        local_ns: dict[str, Any] = {}
         try:
             with contextlib.redirect_stdout(stdout_buf):
-                exec(compile(code, "<inspect_geometry>", "exec"), env_globals, local_ns)
-            result_val = local_ns.get("result")
+                exec(compile(code, "<inspect_geometry>", "exec"), env_globals)
+            result_val = env_globals.get("result")
             return {
                 "call_ok": True,
                 "snapshot_id": self.cache.snapshot_id,

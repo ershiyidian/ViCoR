@@ -38,6 +38,25 @@ def resolve_frozen_layout(native_root: Path, task: str, *, seed: int = 0, episod
     return layout, sha256_file(layout)
 
 
+def _ensure_ffmpeg_on_path(output_dir: Path) -> None:
+    import os
+    import shutil
+    if shutil.which("ffmpeg") is not None:
+        return
+    try:
+        import imageio_ffmpeg
+        exe = Path(imageio_ffmpeg.get_ffmpeg_exe()).resolve()
+        if exe.is_file():
+            bin_dir = (output_dir / "_bin").resolve()
+            bin_dir.mkdir(parents=True, exist_ok=True)
+            link = bin_dir / "ffmpeg"
+            if not link.exists():
+                link.symlink_to(exe)
+            os.environ["PATH"] = f"{bin_dir}:{os.environ.get('PATH', '')}".rstrip(":")
+    except Exception:
+        pass
+
+
 def main(argv: list[str] | None = None) -> None:
     repo_rua = Path(__file__).resolve().parents[1] / "uni-robot-agent"
     if str(repo_rua) not in sys.path:
@@ -67,6 +86,7 @@ def main(argv: list[str] | None = None) -> None:
     else:
         layout, digest = resolve_frozen_layout(root, args.task, seed=args.seed, episode_idx=args.episode_idx)
 
+    _ensure_ffmpeg_on_path(args.output_dir.expanduser().resolve())
     run_id = args.run_id or f"{args.task}_s{args.seed}_ep{args.episode_idx}"
     runtime_shim = SimpleNamespace(
         create_native=native_compat.create_native,

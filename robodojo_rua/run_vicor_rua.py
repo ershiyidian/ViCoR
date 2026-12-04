@@ -17,15 +17,15 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from vicor_rua import ViCoRRuaConfig, ViCoRRuaRunner  # noqa: E402
 
 
-def _wait_for_env_server(url: str, proc: subprocess.Popen[str], timeout_s: float = 240.0) -> None:
+def _wait_for_env_server(url: str, proc: subprocess.Popen[str], timeout_s: float = 360.0) -> None:
     deadline = time.monotonic() + timeout_s
-    with httpx.Client(timeout=3.0) as client:
+    with httpx.Client(timeout=3.0, trust_env=False) as client:
         while time.monotonic() < deadline:
             if proc.poll() is not None:
                 raise RuntimeError(f"RoboDojo env server exited early with code {proc.returncode}")
             try:
-                r = client.get(f"{url.rstrip('/')}/health")
-                if r.status_code < 500:
+                r = client.get(f"{url.rstrip('/')}/info")
+                if r.status_code == 200:
                     return
             except Exception:
                 pass
@@ -59,6 +59,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--output-dir", type=Path, default=Path(__file__).resolve().parent / "runs")
     args = parser.parse_args(argv)
 
+    os.environ.setdefault("NO_PROXY", "127.0.0.1,localhost")
+    os.environ.setdefault("no_proxy", "127.0.0.1,localhost")
     if not args.env_url and not args.spawn_env:
         parser.error("Provide either --env-url URL or --spawn-env")
 
@@ -99,6 +101,8 @@ def main(argv: list[str] | None = None) -> int:
                 cmd.append("--no-depth")
             child_env = dict(os.environ)
             child_env["CUDA_VISIBLE_DEVICES"] = str(args.env_gpu)
+            child_env["ROBODOJO_PHYS_GPU"] = str(args.env_gpu)
+            child_env["ROBODOJO_DEVICE_ID"] = str(args.env_gpu)
             rua_pkg = str(Path(__file__).resolve().parent / "uni-robot-agent")
             child_env["PYTHONPATH"] = f"{rua_pkg}:{child_env.get('PYTHONPATH', '')}".rstrip(":")
             env_proc = subprocess.Popen(cmd, env=child_env, text=True)
