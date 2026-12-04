@@ -1,6 +1,8 @@
 """ViCoR main controller and VISTA-compatible visual memory/tool runtime."""
 from __future__ import annotations
 
+import os
+
 import asyncio
 import base64
 import io
@@ -275,7 +277,9 @@ class VISTAReflexMain:
         self.observed_frame=None
         self.final_episode_id=None
         self.episode_history_events={}
-        self.prompt_extension=PROMPT_EXTENSION_FILE.read_text(encoding='utf-8').strip()
+        _ext_env = os.environ.get('VICOR_PROMPT_EXTENSION_FILE', '').strip()
+        _ext_path = Path(_ext_env) if _ext_env else PROMPT_EXTENSION_FILE
+        self.prompt_extension = _ext_path.read_text(encoding='utf-8').strip()
         self.compaction_threshold=compaction_threshold
         self.game=load_game(game_env.config.game_id)
         self.task=load_task(game_env.config.game_id,game_env.config.task_id)
@@ -424,12 +428,20 @@ class VISTAReflexMain:
                                               expected_epoch=self.request_epoch,
                                               expected_lifecycle_epoch=self.request_lifecycle_epoch)
             if receipt.get('status')=='no_action':
+                if self.actions.clock_env is not None:
+                    _w = await self.actions.submit({'action':'wait','duration':2.0},source='main',frame=frame,
+                                                   expected_epoch=self.request_epoch,
+                                                   expected_lifecycle_epoch=self.request_lifecycle_epoch)
+                    if _w.get('status')=='executing':
+                        _wc = await self.actions.wait_for_completion(_w['action_id'])
+                        receipt = {**receipt, 'finished_at': _wc['monotonic']}
                 after=await self._dispatch_screenshot_after(frame,received_after=receipt['finished_at'])
                 self.scene_frame=self.observed_frame=after
                 self.events.add('vista_empty_decision',episode_id=frame.episode_id,
                                 action=None,output=receipt,frame_id=after.frame_id)
-                return ToolReply('No valid action was executed. Final game screen.',
-                                 False,frame_evidence(after))
+                _msg = ('No tool call was made. The episode is still active and paused between actions; call an action, wait, or reflex tool to continue.'
+                        if self.actions.clock_env is not None else 'No valid action was executed. Final game screen.')
+                return ToolReply(_msg, False, frame_evidence(after))
             if receipt.get('status')=='executing':
                 completed=await self.actions.wait_for_completion(receipt['action_id'])
                 receipt={**receipt,'status':'completed' if completed['reason']=='duration_completed'
@@ -530,9 +542,15 @@ class VISTAReflexMain:
         async with self.actions.inference():
             started=time.monotonic()
             try:
+                eff_turn = 'low' if self.conversation.checkpoint_pending else self.effort
+                budget_toks = (
+                    None
+                    if (self.client.backend != 'ninfer' or self.actions.clock_env is not None)
+                    else {'high': 2048, 'medium': 768, 'low': 256}.get(eff_turn)
+                )
                 return await self.client.ask(self.messages,active_tools,role='main',
-                                             max_tokens=8192,effort=('low' if self.conversation.checkpoint_pending else self.effort),
-                                             reasoning_budget_tokens=({'high':2048,'medium':768,'low':256}.get(self.effort) if self.client.backend=='ninfer' else None))
+                                             max_tokens=8192,effort=eff_turn,
+                                             reasoning_budget_tokens=budget_toks)
             finally:
                 self.events.add('vista_main_inference',elapsed_s=time.monotonic()-started,
                                 episode_id=frame.episode_id if frame else None,
@@ -768,6 +786,12 @@ class VISTAReflexMain:
                 for notice in notices:
                     if notice.get('event')=='native_episode_complete':
                         text.append(f"Attempt {notice['episode_index']} ended with status {notice['status']}; history event {notice['history_event']}.")
+                        if os.environ.get('VICOR_ADAPTIVE_LEAD', '1').strip().lower() not in ('0', 'false', 'no') and self.actions.clock_env is None and hasattr(self.engine, '_lead_s'):
+                            _ls = self.engine._lead_s()
+                            text.append(f"Measured fast-reflex confirmation latency is ~{_ls:.2f}s (pred_x/pred_dx already project +{_ls:.2f}s ahead); trigger early enough (or use target['pred_dx']/target['ttc'] >= {_ls:.2f}s) so the action lands on time.")
+                        if (os.environ.get('VICOR_REFLEX_FALLBACK_HINT', '').strip().lower() in ('1', 'true', 'yes')
+                                and notice.get('status') != 'success' and bool(self.engine.cards)):
+                            text.append("If a reflex is not improving score or targets are hard to detect reliably, prefer drop_reflex and play directly with act instead of repeatedly re-tuning failing templates.")
                 self.events.add('vista_reflex_notices_delivered',
                                 frame_id=frame.frame_id,episode_id=frame.episode_id,
                                 event_ids=([group['latest'].get('id') for group in receipts]
@@ -822,7 +846,7 @@ class VISTAReflexMain:
     async def _check_checkpoint(self):
         runtime=self.runtime
         current=self.conversation.prompt_tokens
-        threshold=min(52000, compact_thresholds_for_context(131072,source='model_context_131k').normal_auto_compact_limit)
+        threshold=compact_thresholds_for_context(131072,source='model_context_131k').normal_auto_compact_limit
         if current>=threshold and not self.conversation.checkpoint_pending:
             runtime.context.request_compact_checkpoint(reason='model_context_threshold')
             self.conversation.checkpoint_pending=True

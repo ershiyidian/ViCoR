@@ -165,20 +165,32 @@ class ModelClient:
                 raise ValueError("Requested model differs from configured Responses model")
             self.auth_headers = {"Authorization": f"Bearer {key}"}
         elif backend in {"openai", "ninfer"}:
-            api_key = os.environ.get("VICOR_API_KEY") or os.environ.get("OPENAI_API_KEY") or ""
+            api_key = (os.environ.get("VICOR_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip()
             if api_key:
                 self.auth_headers = {"Authorization": f"Bearer {api_key}"}
+            _extra_hdrs = os.environ.get("EXTRA_HTTP_HEADERS", "").strip()
+            if _extra_hdrs:
+                try:
+                    self.auth_headers.update(json.loads(_extra_hdrs))
+                except Exception:
+                    pass
         else:
             raise ValueError(f"Unknown model backend: {backend}")
         self.endpoint, self.model, self.events = endpoint, model, events
-        self.api_slot_dir = api_slot_dir if backend == "codex-responses" else None
-        self.api_slot_limit = api_slot_limit
+        self.is_responses = (backend == "codex-responses") or endpoint.rstrip("/").endswith("/responses")
+        _env_slot_dir = os.environ.get("API_SLOT_DIR", "").strip() or None
+        _env_slot_lim = os.environ.get("API_SLOT_LIMIT", "").strip()
+        self.api_slot_dir = api_slot_dir or _env_slot_dir
+        self.api_slot_limit = int(_env_slot_lim) if _env_slot_lim else api_slot_limit
+        self.actions = None
         self.directory = Path(directory)
         self.directory.mkdir(parents=True, exist_ok=True)
+        _read_timeout_env = os.environ.get("LLM_HTTP_READ_TIMEOUT", "180").strip()
+        _read_timeout = None if _read_timeout_env.lower() in ("none", "0", "") else float(_read_timeout_env)
         self.http = httpx.AsyncClient(
             timeout=httpx.Timeout(
                 connect=12 if backend == "codex-responses" else 10,
-                read=None,
+                read=_read_timeout,
                 write=180,
                 pool=180,
             )
@@ -198,16 +210,29 @@ class ModelClient:
         self.sequence += 1
         number = self.sequence
         began = time.monotonic()
-        if self.backend == "codex-responses":
+        if self.is_responses:
+            _sys_parts, _non_sys = [], []
+            for _m in messages:
+                if _m.get("role") == "system":
+                    _c = _m.get("content")
+                    if isinstance(_c, str) and _c.strip():
+                        _sys_parts.append(_c)
+                    elif isinstance(_c, list):
+                        _sys_parts.extend(str(p.get("text", "")) for p in _c if p.get("type") == "text")
+                else:
+                    _non_sys.append(_m)
             payload: dict[str, Any] = {
                 "model": self.model,
-                "input": to_responses_input(messages),
+                "input": to_responses_input(_non_sys),
                 "reasoning": {"effort": effort},
                 "max_output_tokens": max(max_tokens, 4096 if role == "main" else 8192),
-                "temperature": 0,
                 "store": False,
-                "stream": True,
+                "stream": (self.backend == "codex-responses"),
             }
+            if _sys_parts:
+                payload["instructions"] = "\n\n".join(_sys_parts)
+            if self.backend == "codex-responses":
+                payload["temperature"] = 0
             if tools:
                 payload.update({"tools": to_responses_tools(tools), "tool_choice": "auto"})
         else:
@@ -236,7 +261,7 @@ class ModelClient:
                 "reasoning_effort": effort,
                 "reasoning_budget_tokens": payload.get("reasoning_budget_tokens"),
                 "max_output_tokens": payload.get("max_output_tokens", payload.get("max_tokens")),
-                "temperature": payload["temperature"],
+                "temperature": payload.get("temperature"),
                 **payload.get("chat_template_kwargs", {}),
             },
         )
@@ -273,17 +298,30 @@ class ModelClient:
                         raise RuntimeError("Model response stream ended without a complete response")
             self.events.add("model_stream_finished", role=role, request_id=number, events_received=event_count)
         else:
+            _main_tier = os.environ.get("MAIN_SERVICE_TIER", "").strip()
+            if _main_tier:
+                payload["service_tier"] = _main_tier
             lock = _LOCAL_MODEL_ENDPOINT_LOCKS.setdefault(self.endpoint, asyncio.Lock())
             async with lock:
+                _transport_errors = 0
+                response = None
                 for _attempt in range(240):
-                    response = await self.http.post(
-                        self.endpoint,
-                        json=payload,
-                        headers={"X-Agent-ID": role, **self.auth_headers},
-                    )
-                    if response.status_code not in (429, 502, 503, 504):
+                    try:
+                        async with api_slot(self.api_slot_dir, self.api_slot_limit):
+                            response = await self.http.post(
+                                self.endpoint,
+                                json=payload,
+                                headers={"X-Agent-ID": role, **self.auth_headers},
+                            )
+                    except httpx.TransportError:
+                        _transport_errors += 1
+                        if _transport_errors >= 8:
+                            raise
+                        await asyncio.sleep(min(0.5 * _transport_errors, 3.0))
+                        continue
+                    if response.status_code not in (429, 500, 502, 503, 504, 520, 522, 524):
                         break
-                    await asyncio.sleep(0.25)
+                    await asyncio.sleep(min(0.5 + 0.25 * _attempt, 3.0))
             if response.is_error:
                 self.events.add(
                     "model_http_error",
@@ -295,7 +333,7 @@ class ModelClient:
                 )
             response.raise_for_status()
             data = response.json()
-        if self.backend == "codex-responses":
+        if self.is_responses:
             assistant, usage, finish_reason = from_responses_output(data)
         else:
             choice = data["choices"][0]
@@ -322,7 +360,7 @@ class ModelClient:
             json.dumps(record, ensure_ascii=False, indent=2),
             encoding="utf-8",
         )
-        if self.backend == "codex-responses" and finish_reason == "length":
+        if self.is_responses and finish_reason == "length":
             raise RuntimeError(
                 f"Model output reached budget without completing: role={role}, "
                 f"output_tokens={usage.get('completion_tokens')}, "

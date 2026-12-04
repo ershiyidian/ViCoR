@@ -27,6 +27,7 @@ class ActionArbiter:
                           and game_env.config.pause_during_inference else None)
         self.clock_actions: set[int] = set()
         self._inference_count = 0
+        self._ttft_pause_count = 0
         self._inference_started_at: float | None = None
         self._inference_paused_seconds = 0.0
         self._inference_changed = asyncio.Condition(self.lock)
@@ -78,6 +79,55 @@ class ActionArbiter:
                     self._inference_paused_seconds += time.monotonic() - self._inference_started_at
                     self._inference_started_at = None
                 self._inference_changed.notify_all()
+
+    async def ttft_pause_enter(self) -> bool:
+        if self.clock_env is not None or self.game_env is None:
+            return False
+        async with self.lock:
+            if self.awaiting_start or self.intermission_active or self.learning_paused:
+                return False
+            self._ttft_pause_count += 1
+            if self._ttft_pause_count == 1:
+                pause = asyncio.create_task(self.game_env.pause_game())
+                try:
+                    await asyncio.shield(pause)
+                except BaseException:
+                    try:
+                        await pause
+                    except Exception:
+                        pass
+                    self._ttft_pause_count = max(0, self._ttft_pause_count - 1)
+                    if (self._ttft_pause_count == 0
+                            and not self.awaiting_start
+                            and not self.intermission_active
+                            and not self.learning_paused):
+                        try:
+                            await self.game_env.resume_game()
+                        except Exception:
+                            pass
+                    raise
+        return True
+
+    async def _do_ttft_pause_exit(self) -> None:
+        async with self.lock:
+            if self._ttft_pause_count <= 0:
+                return
+            self._ttft_pause_count -= 1
+            if (self._ttft_pause_count == 0
+                    and not self.awaiting_start
+                    and not self.learning_paused
+                    and not self.intermission_active):
+                await self.game_env.resume_game()
+
+    async def ttft_pause_exit(self) -> None:
+        if self.clock_env is not None or self.game_env is None:
+            return
+        cleanup = asyncio.create_task(self._do_ttft_pause_exit())
+        try:
+            await asyncio.shield(cleanup)
+        except asyncio.CancelledError:
+            await cleanup
+            raise
 
     @asynccontextmanager
     async def inference(self):

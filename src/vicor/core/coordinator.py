@@ -709,6 +709,7 @@ class VisualReflexCoordinator(BaseCoordinator):
                 page, self.role_profile.physical, self.events,
                 game_env=self.env, max_steps=self.config.max_steps)
             self.actions.set_episode(self.env._episode_id)
+            self.model.actions = self.actions
             self.frames = FrameStream(self.env, self.events, self.fps, screenshot_every=self.screenshot_every)
             tasks.append(asyncio.create_task(self.frames.run(), name='frames'))
             await self.frames.next()
