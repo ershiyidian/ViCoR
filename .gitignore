@@ -18,3 +18,9 @@ outputs/
 
 # Credentials & local env
 .env
+
+# Local manuscript drafts & archives
+/paper/
+/*.zip
+/robodojo_rua/uni-robot-agent/
+/robodojo_rua/runs/
