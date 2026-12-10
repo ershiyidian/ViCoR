@@ -207,8 +207,8 @@ class ReflexRuntime:
             for digest, blob in asset_blobs.items():
                 self.store.write_asset(digest, blob)
 
-            await self.sandbox.load_card(card, str(self.store.assets_dir))
-
+            # Snapshot all host state & persisted files BEFORE mutating the worker so any
+            # snapshot I/O error aborts cleanly without leaving worker ahead of host state.
             card_path = self.cards_dir / f"{card.name}.json"
             manifest_path = self.store.manifest_path
             status_path = self.status_writer.path
@@ -218,7 +218,10 @@ class ReflexRuntime:
             prev_cards = dict(self.cards)
             prev_revision = self.revision
             prev_state = dict(self.state)
+            worker_loaded = False
             try:
+                await self.sandbox.load_card(card, str(self.store.assets_dir))
+                worker_loaded = True
                 atomic_write_text(card_path, json.dumps(card.manifest(), ensure_ascii=False, indent=2) + "\n")
                 self.store.write_manifest(self.config.manifest(card_digest=card.source_digest))
                 self.status_writer.write(
@@ -229,11 +232,12 @@ class ReflexRuntime:
                 self.gate.reset()
                 self.stats.setdefault(card.name, {"query_count": 0, "action_count": 0, "none_count": 0, "invalid_count": 0})
                 self.state[card.name] = {"version": card.version, "memory": card.memory, "last_decision": None}
-            except BaseException:
+            except BaseException as exc:
                 # Compensating rollback across host disk, host memory, and worker active card
                 self.cards = prev_cards
                 self.revision = prev_revision
                 self.state = prev_state
+                rollback_errors: list[str] = []
                 for path_obj, prev_bytes in (
                     (card_path, prev_card_bytes),
                     (manifest_path, prev_manifest_bytes),
@@ -244,16 +248,21 @@ class ReflexRuntime:
                             atomic_write_text(path_obj, prev_bytes.decode("utf-8"))
                         else:
                             path_obj.unlink(missing_ok=True)
-                    except Exception:
-                        pass
-                try:
-                    if existing is not None:
-                        await self.sandbox.load_card(existing, str(self.store.assets_dir))
-                    elif hasattr(self.sandbox, "_restart_worker_locked"):
-                        await self.sandbox.close()
-                        await self.sandbox.start()
-                except Exception:
-                    pass
+                    except Exception as rb_exc:
+                        rollback_errors.append(f"restore {path_obj.name}: {rb_exc}")
+                if worker_loaded:
+                    try:
+                        if existing is not None:
+                            await self.sandbox.load_card(existing, str(self.store.assets_dir))
+                        elif hasattr(self.sandbox, "_restart_worker_locked"):
+                            await self.sandbox.close()
+                            await self.sandbox.start()
+                    except Exception as rb_exc:
+                        rollback_errors.append(f"restore worker: {rb_exc}")
+                if rollback_errors:
+                    raise RuntimeError(
+                        f"deploy_reflex failed ({exc!r}) and rollback failed: {'; '.join(rollback_errors)}"
+                    ) from exc
                 raise
 
             self.store.record(

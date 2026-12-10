@@ -798,6 +798,32 @@ def test_adversarial_sol_review_regressions(tmp_path: Path) -> None:
             assert rt.store.manifest_path.read_text(encoding="utf-8") == v1_manifest
             assert rt.status_writer.path.read_text(encoding="utf-8") == v1_status
 
+            # Rollback failure itself is explicitly reported (never silently swallowed)
+            orig_atomic = __import__("vicor.core.reflex.runtime", fromlist=["atomic_write_text"]).atomic_write_text
+            import vicor.core.reflex.runtime as _rt_mod
+
+            def _fail_on_rollback(path: Path, text: str) -> None:
+                if path == rt.store.manifest_path:
+                    raise OSError("rollback disk error")
+                orig_atomic(path, text)
+
+            rt.status_writer.write = _status_fail  # type: ignore[method-assign]
+            _rt_mod.atomic_write_text = _fail_on_rollback  # type: ignore[assignment]
+            try:
+                with pytest.raises(RuntimeError, match="rollback failed"):
+                    await rt.deploy_reflex(
+                        {
+                            "name": "dodge",
+                            "images": {"enemy": {"png_base64": b64}},
+                            "rules": [{"name": "r2", "mode": "motion", "action_prompt": "Dodge"}],
+                        }
+                    )
+            finally:
+                _rt_mod.atomic_write_text = orig_atomic  # type: ignore[assignment]
+                rt.status_writer.write = orig_status_write  # type: ignore[method-assign]
+                # Restore clean v1 manifest so subsequent checks stay consistent
+                orig_atomic(rt.store.manifest_path, v1_manifest)
+
             # Lost LOAD_ACK IPC error forces worker respawn & reload of v1 card
             orig_send = rt.sandbox._send_load_rules_locked  # type: ignore[attr-defined]
             failed_once = {"done": False}
