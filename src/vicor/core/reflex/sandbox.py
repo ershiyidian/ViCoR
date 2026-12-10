@@ -21,6 +21,10 @@ from .ipc import IPC_VERSION, FrameMmapWriter, IPCProtocolError, async_read_json
 MAX_TOTAL_CANDIDATES = 64
 
 
+class _WorkerRejectedRulesError(RuntimeError):
+    """Raised when the worker explicitly rejected LOAD_RULES with ok=False without mutating state."""
+
+
 def _pid_start_ticks(pid: int) -> int | None:
     """Read Linux process start ticks from /proc/<pid>/stat (field 22) to guard against PID reuse."""
     try:
@@ -270,8 +274,10 @@ class _BaseMmapSandbox:
             async_read_json_frame(self._proc.stdout, max_bytes=self._config.ipc_max_message_bytes),
             timeout=5.0,
         )
-        if not reply or reply.get("type") != "LOAD_ACK" or reply.get("request_id") != req_id or not reply.get("ok"):
-            raise RuntimeError(f"Worker rejected LOAD_RULES: {reply!r}")
+        if not reply or reply.get("type") != "LOAD_ACK" or reply.get("request_id") != req_id:
+            raise IPCProtocolError(f"Invalid LOAD_ACK response: {reply!r}")
+        if not reply.get("ok"):
+            raise _WorkerRejectedRulesError(f"Worker rejected LOAD_RULES: {reply.get('error') or reply!r}")
 
     async def load_card(self, card: ReflexCard, asset_dir: str) -> None:
         async with self._lock:
@@ -281,9 +287,11 @@ class _BaseMmapSandbox:
                 await self._spawn_worker()
             try:
                 await self._send_load_rules_locked(card, asset_dir)
-            except (asyncio.TimeoutError, BrokenPipeError, ConnectionResetError, IPCProtocolError) as exc:
-                # Lost ACK or IPC error may leave worker activated on the new card while host
-                # still considers the old card active. Force worker respawn + reload of _active_card.
+            except (FileNotFoundError, _WorkerRejectedRulesError):
+                raise
+            except Exception as exc:
+                # Any post-send IPC/timeout/protocol/runtime failure may leave worker activated on
+                # the new card while host considers the old card active. Force respawn + reload.
                 await self._restart_worker_locked()
                 raise RuntimeError(f"Worker LOAD_RULES IPC failed (worker rolled back): {exc}") from exc
             self._active_card = card
@@ -485,6 +493,8 @@ class DockerRuleSandbox(_BaseMmapSandbox):
             "run",
             "--rm",
             "-i",
+            "--user",
+            f"{os.getuid()}:{os.getgid()}",
             "--network=none",
             "--read-only",
             "--cap-drop=ALL",

@@ -1,78 +1,67 @@
-"""ViCoR declarative visual reflex package."""
+"""ViCoR declarative visual reflex package.
 
-from .config import AblationConfig, ReflexConfig, SandboxConfig
-from .contracts import (
-    Box,
-    CandidateFilter,
-    DecisionStatus,
-    DetectionBatch,
-    DetectionMode,
-    EvidenceFrame,
-    EvidenceKind,
-    FrameDescriptor,
-    ImageBinding,
-    ParsedReflexOutput,
-    ReflexCard,
-    ReflexDecision,
-    ReflexEvent,
-    RotationMode,
-    RuleSandbox,
-    SandboxBackend,
-    TriggerCandidate,
-    TriggerRule,
-    VisualMode,
-)
-from .decision import build_reflex_prompt, evaluate_reflex_decision, normalize_provider_text, parse_reflex_output
-from .rules import (
-    DEPLOY_REFLEX_SCHEMA,
-    apply_candidate_filter,
-    compile_reflex_card,
-    crop_png_to_binding_entry,
-    migrate_legacy_card_dict,
-)
-from .runtime import ExecutionGate, ReflexRuntime
-from .sandbox import DockerRuleSandbox, ProcessRuleSandbox, create_rule_sandbox
-from .store import FileReflexArtifactStore, StatusWriter, atomic_write_bytes, atomic_write_text
+Uses PEP 562 lazy exports so lightweight worker subprocesses/containers
+(e.g. ``python3 -m vicor.core.reflex.worker`` inside ``--network=none`` Docker)
+never eagerly import host-only or HTTP client modules such as ``decision.py``.
+"""
 
-__all__ = [
-    "AblationConfig",
-    "Box",
-    "CandidateFilter",
-    "DEPLOY_REFLEX_SCHEMA",
-    "DecisionStatus",
-    "DetectionBatch",
-    "DetectionMode",
-    "DockerRuleSandbox",
-    "EvidenceFrame",
-    "EvidenceKind",
-    "ExecutionGate",
-    "FileReflexArtifactStore",
-    "FrameDescriptor",
-    "ImageBinding",
-    "ParsedReflexOutput",
-    "ProcessRuleSandbox",
-    "ReflexCard",
-    "ReflexConfig",
-    "ReflexDecision",
-    "ReflexEvent",
-    "ReflexRuntime",
-    "RotationMode",
-    "RuleSandbox",
-    "SandboxBackend",
-    "SandboxConfig",
-    "StatusWriter",
-    "TriggerCandidate",
-    "TriggerRule",
-    "VisualMode",
-    "apply_candidate_filter",
-    "atomic_write_bytes",
-    "atomic_write_text",
-    "build_reflex_prompt",
-    "compile_reflex_card",
-    "create_rule_sandbox",
-    "crop_png_to_binding_entry",
-    "evaluate_reflex_decision",
-    "migrate_legacy_card_dict",
-    "normalize_provider_text",
-    "parse_reflex_output",
-]
+from __future__ import annotations
+
+import importlib
+from typing import Any
+
+_EXPORTS: dict[str, tuple[str, str]] = {
+    "AblationConfig": (".config", "AblationConfig"),
+    "ReflexConfig": (".config", "ReflexConfig"),
+    "SandboxConfig": (".config", "SandboxConfig"),
+    "Box": (".contracts", "Box"),
+    "CandidateFilter": (".contracts", "CandidateFilter"),
+    "DecisionStatus": (".contracts", "DecisionStatus"),
+    "DetectionBatch": (".contracts", "DetectionBatch"),
+    "DetectionMode": (".contracts", "DetectionMode"),
+    "EvidenceFrame": (".contracts", "EvidenceFrame"),
+    "EvidenceKind": (".contracts", "EvidenceKind"),
+    "FrameDescriptor": (".contracts", "FrameDescriptor"),
+    "ImageBinding": (".contracts", "ImageBinding"),
+    "ParsedReflexOutput": (".contracts", "ParsedReflexOutput"),
+    "ReflexCard": (".contracts", "ReflexCard"),
+    "ReflexDecision": (".contracts", "ReflexDecision"),
+    "ReflexEvent": (".contracts", "ReflexEvent"),
+    "RotationMode": (".contracts", "RotationMode"),
+    "RuleSandbox": (".contracts", "RuleSandbox"),
+    "SandboxBackend": (".contracts", "SandboxBackend"),
+    "TriggerCandidate": (".contracts", "TriggerCandidate"),
+    "TriggerRule": (".contracts", "TriggerRule"),
+    "VisualMode": (".contracts", "VisualMode"),
+    "build_reflex_prompt": (".decision", "build_reflex_prompt"),
+    "evaluate_reflex_decision": (".decision", "evaluate_reflex_decision"),
+    "normalize_provider_text": (".decision", "normalize_provider_text"),
+    "parse_reflex_output": (".decision", "parse_reflex_output"),
+    "DEPLOY_REFLEX_SCHEMA": (".rules", "DEPLOY_REFLEX_SCHEMA"),
+    "apply_candidate_filter": (".rules", "apply_candidate_filter"),
+    "compile_reflex_card": (".rules", "compile_reflex_card"),
+    "crop_png_to_binding_entry": (".rules", "crop_png_to_binding_entry"),
+    "migrate_legacy_card_dict": (".rules", "migrate_legacy_card_dict"),
+    "ExecutionGate": (".runtime", "ExecutionGate"),
+    "ReflexRuntime": (".runtime", "ReflexRuntime"),
+    "DockerRuleSandbox": (".sandbox", "DockerRuleSandbox"),
+    "ProcessRuleSandbox": (".sandbox", "ProcessRuleSandbox"),
+    "create_rule_sandbox": (".sandbox", "create_rule_sandbox"),
+    "FileReflexArtifactStore": (".store", "FileReflexArtifactStore"),
+    "StatusWriter": (".store", "StatusWriter"),
+    "atomic_write_bytes": (".store", "atomic_write_bytes"),
+    "atomic_write_text": (".store", "atomic_write_text"),
+}
+
+__all__ = sorted(_EXPORTS.keys())
+
+
+def __getattr__(name: str) -> Any:
+    spec = _EXPORTS.get(name)
+    if spec is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr_name = spec
+    mod = importlib.import_module(mod_name, __name__)
+    val = getattr(mod, attr_name)
+    globals()[name] = val
+    return val

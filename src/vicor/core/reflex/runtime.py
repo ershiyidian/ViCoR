@@ -210,7 +210,11 @@ class ReflexRuntime:
             await self.sandbox.load_card(card, str(self.store.assets_dir))
 
             card_path = self.cards_dir / f"{card.name}.json"
+            manifest_path = self.store.manifest_path
+            status_path = self.status_writer.path
             prev_card_bytes = card_path.read_bytes() if card_path.is_file() else None
+            prev_manifest_bytes = manifest_path.read_bytes() if manifest_path.is_file() else None
+            prev_status_bytes = status_path.read_bytes() if status_path.is_file() else None
             prev_cards = dict(self.cards)
             prev_revision = self.revision
             prev_state = dict(self.state)
@@ -230,13 +234,18 @@ class ReflexRuntime:
                 self.cards = prev_cards
                 self.revision = prev_revision
                 self.state = prev_state
-                try:
-                    if prev_card_bytes is not None:
-                        atomic_write_text(card_path, prev_card_bytes.decode("utf-8"))
-                    else:
-                        card_path.unlink(missing_ok=True)
-                except Exception:
-                    pass
+                for path_obj, prev_bytes in (
+                    (card_path, prev_card_bytes),
+                    (manifest_path, prev_manifest_bytes),
+                    (status_path, prev_status_bytes),
+                ):
+                    try:
+                        if prev_bytes is not None:
+                            atomic_write_text(path_obj, prev_bytes.decode("utf-8"))
+                        else:
+                            path_obj.unlink(missing_ok=True)
+                    except Exception:
+                        pass
                 try:
                     if existing is not None:
                         await self.sandbox.load_card(existing, str(self.store.assets_dir))

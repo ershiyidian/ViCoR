@@ -8,7 +8,9 @@ import hashlib
 import io
 import json
 import os
+import shutil
 import struct
+import subprocess
 import time
 import warnings
 from pathlib import Path
@@ -773,6 +775,29 @@ def test_adversarial_sol_review_regressions(tmp_path: Path) -> None:
             )
             assert len(batch_v1.candidates) == 1 and batch_v1.candidates[0].rule_name == "r1"
 
+            # status_writer.write() failure AFTER card_path & manifest_path written must rollback ALL 3 files
+            v1_manifest = rt.store.manifest_path.read_text(encoding="utf-8")
+            v1_status = rt.status_writer.path.read_text(encoding="utf-8")
+            orig_status_write = rt.status_writer.write
+
+            def _status_fail(_payload: Any) -> None:
+                raise OSError("simulated status write failure")
+
+            rt.status_writer.write = _status_fail  # type: ignore[method-assign]
+            with pytest.raises(OSError, match="simulated status write failure"):
+                await rt.deploy_reflex(
+                    {
+                        "name": "dodge",
+                        "images": {"enemy": {"png_base64": b64}},
+                        "rules": [{"name": "r2", "mode": "motion", "action_prompt": "Dodge"}],
+                    }
+                )
+            rt.status_writer.write = orig_status_write  # type: ignore[method-assign]
+            assert rt.cards["dodge"].version == 1
+            assert (tmp_path / "lib2" / "cards" / "dodge.json").read_text(encoding="utf-8") == v1_disk
+            assert rt.store.manifest_path.read_text(encoding="utf-8") == v1_manifest
+            assert rt.status_writer.path.read_text(encoding="utf-8") == v1_status
+
             # Lost LOAD_ACK IPC error forces worker respawn & reload of v1 card
             orig_send = rt.sandbox._send_load_rules_locked  # type: ignore[attr-defined]
             failed_once = {"done": False}
@@ -791,6 +816,27 @@ def test_adversarial_sol_review_regressions(tmp_path: Path) -> None:
                 scene.tobytes(), frame_id=21, episode_id="ep1", width=320, height=240, monotonic_ns=2_100_000_000
             )
             assert len(batch_after_ack_loss.candidates) == 1 and batch_after_ack_loss.candidates[0].rule_name == "r1"
+
+            # Unexpected RuntimeError (e.g. bad LOAD_ACK type/id) also triggers worker respawn & v1 rollback
+            bad_ack_once = {"done": False}
+            pid_before_bad_ack = rt.sandbox._proc.pid if rt.sandbox._proc is not None else None  # type: ignore[attr-defined]
+
+            async def _bad_ack_type(*a: Any, **kw: Any) -> None:
+                if not bad_ack_once["done"]:
+                    bad_ack_once["done"] = True
+                    raise RuntimeError("Unexpected LOAD_ACK: {'type': 'GARBAGE'}")
+                await orig_send(*a, **kw)
+
+            rt.sandbox._send_load_rules_locked = _bad_ack_type  # type: ignore[attr-defined]
+            with pytest.raises(RuntimeError, match="worker rolled back"):
+                await rt.sandbox.load_card(rt.cards["dodge"], str(rt.store.assets_dir))
+            rt.sandbox._send_load_rules_locked = orig_send  # type: ignore[attr-defined]
+            pid_after_bad_ack = rt.sandbox._proc.pid if rt.sandbox._proc is not None else None  # type: ignore[attr-defined]
+            assert pid_after_bad_ack is not None and pid_after_bad_ack != pid_before_bad_ack
+            batch_after_bad_ack = await rt.sandbox.detect(
+                scene.tobytes(), frame_id=22, episode_id="ep1", width=320, height=240, monotonic_ns=2_200_000_000
+            )
+            assert len(batch_after_bad_ack.candidates) == 1 and batch_after_bad_ack.candidates[0].rule_name == "r1"
 
             # Race-free latest-wins coalescing under concurrent detect() arrivals
             t1 = asyncio.create_task(
@@ -833,3 +879,109 @@ def test_adversarial_sol_review_regressions(tmp_path: Path) -> None:
         }
     )
     assert c_shared.images["enemy"].width == 24 and len(b_shared) == 1
+
+
+# ---------------------------------------------------------------------------
+# 9. Real DockerRuleSandbox end-to-end live container verification
+# ---------------------------------------------------------------------------
+
+def _docker_worker_image_available(image: str = "vicor-reflex-worker:latest") -> bool:
+    if shutil.which("docker") is None:
+        return False
+    try:
+        res = subprocess.run(
+            ["docker", "image", "inspect", image],
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            timeout=5,
+            check=False,
+        )
+        return res.returncode == 0
+    except Exception:
+        return False
+
+
+@pytest.mark.skipif(
+    not _docker_worker_image_available(),
+    reason="Docker daemon or vicor-reflex-worker:latest image not available on this host",
+)
+def test_docker_sandbox_end_to_end_live_container(tmp_path: Path) -> None:
+    async def _run() -> None:
+        red_sprite, _, red_b64 = _make_sprite_patch(color=(230, 30, 30), size=(24, 24))
+        blue_sprite, _, blue_b64 = _make_sprite_patch(color=(30, 80, 240), size=(28, 16))
+        store = FileReflexArtifactStore(tmp_path / "docker_artifacts")
+
+        card_v1, blobs_v1 = compile_reflex_card(
+            {
+                "name": "docker_dodge",
+                "images": {"red_enemy": {"png_base64": red_b64}},
+                "rules": [
+                    {
+                        "name": "r_red",
+                        "mode": "template",
+                        "target": "red_enemy",
+                        "threshold": 0.75,
+                        "scales": [1.0],
+                        "action_prompt": "Jump",
+                    }
+                ],
+            }
+        )
+        for digest, blob in blobs_v1.items():
+            store.write_asset(digest, blob)
+
+        sb_cfg = SandboxConfig(
+            backend=SandboxBackend.DOCKER,
+            docker_image="vicor-reflex-worker:latest",
+            max_frame_bytes=320 * 240 * 3,
+            frame_timeout_s=0.5,
+            run_dir=tmp_path / "docker_run",
+        )
+        sandbox = DockerRuleSandbox(sb_cfg)
+        await sandbox.start()
+        try:
+            await sandbox.load_card(card_v1, str(store.assets_dir))
+            s1 = _make_scene(sprite=red_sprite, pos=(200, 100))
+            s2 = _make_scene(sprite=red_sprite, pos=(170, 100))
+            b1 = await sandbox.detect(
+                s1.tobytes(), frame_id=1, episode_id="ep_docker", width=320, height=240, monotonic_ns=100_000_000
+            )
+            b2 = await sandbox.detect(
+                s2.tobytes(), frame_id=2, episode_id="ep_docker", width=320, height=240, monotonic_ns=200_000_000
+            )
+            assert len(b1.candidates) == 1 and b1.candidates[0].rule_name == "r_red"
+            assert len(b2.candidates) == 1 and b2.candidates[0].velocity_x < -100.0
+
+            # Live hot-reload with a brand-new asset staged into mounted assets_dir:ro
+            card_v2, blobs_v2 = compile_reflex_card(
+                {
+                    "name": "docker_dodge",
+                    "images": {"blue_enemy": {"png_base64": blue_b64}},
+                    "rules": [
+                        {
+                            "name": "r_blue",
+                            "mode": "template",
+                            "target": "blue_enemy",
+                            "threshold": 0.75,
+                            "scales": [1.0],
+                            "action_prompt": "Duck",
+                        }
+                    ],
+                },
+                version=2,
+            )
+            for digest, blob in blobs_v2.items():
+                store.write_asset(digest, blob)
+            await sandbox.load_card(card_v2, str(store.assets_dir))
+
+            s3 = _make_scene(sprite=blue_sprite, pos=(150, 120))
+            b3 = await sandbox.detect(
+                s3.tobytes(), frame_id=3, episode_id="ep_docker", width=320, height=240, monotonic_ns=300_000_000
+            )
+            assert len(b3.candidates) == 1 and b3.candidates[0].rule_name == "r_blue"
+        finally:
+            run_dir = sandbox._run_dir
+            await sandbox.close()
+            assert run_dir is not None and not run_dir.exists()
+
+    asyncio.run(_run())
