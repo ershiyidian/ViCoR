@@ -27,8 +27,8 @@ Acting in a changing world requires both deliberate control for exploration and 
 **ViCoR** (**Vi**sual **Co**nditioned **R**eflex, `c`) bridges deliberate intent and sight-conditioned reaction with fixed model weights:
 
 - **Deliberate Main VLM**: Explores the environment, plans long-horizon behavior, maintains structured visual memory (`GUIDE.md` and `WORKING.md`), and decides which recurring real-time situations to offload.
-- **Visual Trigger & Distilled Guidance**: Binds each reflex to a lightweight visual event detector (`script`) paired with concise situational guidance (`guide`) and optional reference crops distilled from experience.
-- **Sight-Conditioned Fast Branch**: When the detector fires, a fast no-thinking branch of the same VLM reads `guide` together with a motion-annotated local view to select an action—or abstain via `NONE` when a visual cue is a distractor.
+- **Declarative Visual Triggers & Distilled Guidance**: Binds each reflex card (`deploy_reflex`) to declarative visual detection rules (`template`, `appearance`, or `motion`) paired with concise situational guidance (`action_prompt` / `memory`) and content-addressed reference crops distilled from experience.
+- **Sight-Conditioned Fast Branch**: When the isolated detector fires, a fast no-thinking branch of the same VLM reads the rule guidance together with a motion-annotated local view to emit a strict single-line action—or abstain via `NONE` when a visual cue is a distractor.
 - **Online Practice & Revision**: The main VLM inspects execution receipts and visual outcomes across turns and episodes, progressively refining triggers and guidance during interaction.
 
 ### Empirical Highlights
@@ -47,6 +47,15 @@ All three paradigms illustrated above share the same environment observation str
 | `--mode pure-python` | **Programmatic script** | Main VLM writes `script` triggers whose encoded actions execute directly at trigger time without visual re-verification |
 | `--mode pure-vlm` | **Direct VLM** | Main VLM perceives and acts directly on every step without offloading to a reflex branch |
 
+## Reflex Runtime Architecture
+
+The reflex engine (`src/vicor/core/reflex/`) separates untrusted real-time visual detection from host orchestration and fast-VLM confirmation:
+
+- **Declarative Rule Boundary**: The main VLM deploys immutable, schema-validated `ReflexCard` specifications (`deploy_reflex`) rather than executing arbitrary Python code in the host process.
+- **Isolated Detection Worker (`process` / `docker`)**: Both `ProcessRuleSandbox` and `DockerRuleSandbox` share a single IPC protocol—a pre-allocated `0o600` double-buffered, file-backed `mmap` frame ring (read-only in the worker), `0o444` content-addressed template assets, and length-prefixed UTF-8 JSON control messages (zero `pickle`). The Docker backend runs non-root (`--user uid:gid`) with `--network=none --read-only --cap-drop=ALL`.
+- **Three-Tier State Isolation**: Stateless spatial filtering (`CandidateFilter` in `rules.py`), worker-side cross-frame velocity/TTC tracking (`CandidateTracker` in `tracker.py`), and host-side temporal gating (`ExecutionGate` in `runtime.py`) with stale `lifecycle_epoch` guards and transactional deploy/rollback across disk, host memory, and worker state.
+- **Strict Fast-VLM Contract**: `decision.py` enforces a single-line output grammar (`NONE` or `<box_id> <key>[+<key>] [duration]`) validated directly against the environment's `ActionValidator`.
+
 ## Installation
 
 ### 1. Install `vicor`
@@ -60,7 +69,15 @@ source .venv/bin/activate
 pip install -e .
 ```
 
-### 2. Set Up Benchmarks
+### 2. Optional: Build the Docker Reflex Worker Image
+
+By default ViCoR runs visual detection in an isolated child process (`--sandbox-backend process`). To enable container-level isolation (`--sandbox-backend docker`), build the minimal worker image:
+
+```bash
+docker build -f docker/Dockerfile.reflex-worker -t vicor-reflex-worker:latest .
+```
+
+### 3. Set Up Benchmarks
 
 ViCoR uses a unified runtime interface across five real-time, interactive, and embodied benchmark suites. Run the setup script for the benchmark(s) you wish to evaluate:
 
@@ -100,8 +117,11 @@ vicor run \
   --episodes 5 \
   --max-steps 400 \
   --seed 1800 \
+  --sandbox-backend process \
   --output runs/doodle_jump_vicor
 ```
+
+Pass `--sandbox-backend docker` to run the detection worker inside the read-only, network-disabled `vicor-reflex-worker:latest` container.
 
 ### Run Cross-Domain Benchmarks
 
@@ -121,36 +141,69 @@ vicor run --game robodojo_push_T --task rd_01 --mode full --output runs/robodojo
 
 Each run writes structured telemetry and artifacts under `--output`:
 
+- `config.json`: Run arguments and the canonical SHA-256 `reflex_manifest` (`ReflexConfig`, `SandboxConfig`, `AblationConfig`) for reproducible environment matching.
 - `summary.json`: Episode outcomes, step counts, reflex dispatch share, `NONE` abstention counts, and latency distributions (`model_seconds` vs. `reflex_seconds`).
 - `episode_XX/summary.json`: Per-episode official benchmark metrics and terminal status.
 - `events.jsonl` & `evaluations.jsonl`: Full timestamped trace of frames, triggers, reflex perceptions, and executed actions.
-- `library/`: Learned visual trigger scripts, bound reference crops, and distilled `guide` cards.
+- `library/`: Versioned declarative `ReflexCard` JSON files (`cards/*.json`), content-addressed assets & evidence traces (`reflex_artifacts/`), and atomic runtime status (`PATROL_STATUS.json`).
+
+## Configuration & Testing
+
+Reflex settings are layered into three immutable config objects (`src/vicor/core/reflex/config.py`) backed by namespaced environment variables (see `.env.example`):
+
+| Namespace | Scope | Examples |
+| :--- | :--- | :--- |
+| `VICOR_REFLEX_*` | Core runtime & fast-VLM settings | `VICOR_REFLEX_VISUAL_MODE`, `VICOR_REFLEX_CROP_SIZE`, `VICOR_REFLEX_DEFAULT_LEAD_S` |
+| `VICOR_REFLEX_SANDBOX_*` | Worker isolation & IPC limits | `VICOR_REFLEX_SANDBOX_BACKEND`, `VICOR_REFLEX_SANDBOX_DOCKER_IMAGE`, `VICOR_REFLEX_SANDBOX_FRAME_TIMEOUT_S` |
+| `VICOR_REFLEX_ABLATION_*` | Paper ablations & diagnostics | `VICOR_REFLEX_ABLATION_DISABLE_NONE`, `VICOR_REFLEX_ABLATION_ADAPTIVE_LEAD`, `VICOR_REFLEX_ABLATION_INJECTED_DELAY_S` |
+
+Run the full test suite (contracts, detectors/tracker, strict parser, mmap/IPC, process & live Docker sandboxes, transactional rollback, and RoboDojo integration):
+
+```bash
+PYTHONPATH=src pytest -v
+```
 
 ## Repository Structure
 
 ```text
 ViCoR/
 ├── assets/                          # Light/dark transparent paradigm overview figures
+├── docker/
+│   └── Dockerfile.reflex-worker     # Minimal read-only, network-isolated reflex worker image
 ├── scripts/
 │   ├── env_setup/                   # Per-benchmark installation & overlay setup scripts
 │   └── eval/                        # Convenience evaluation wrapper
-└── src/vicor/
-    ├── cli.py                       # `vicor` CLI (`run`, `list-tasks`, `install-overlays`)
-    ├── core/
-    │   ├── vista_reflex.py          # Main VLM session, visual history & reflex tool bindings
-    │   ├── coordinator.py           # Concurrent observation, main-VLM, reflex & evaluator loop
-    │   ├── visual_reflex.py         # Event-triggered sandbox & motion-annotated Reflex VLM engine
-    │   ├── trigger_template.py      # Built-in visual template & motion detector primitives
-    │   ├── actions.py               # Priority-aware real-time input & lease arbiter
-    │   ├── streams.py               # Continuous frame capture ring buffer & event ledger
-    │   └── prompts/reflex_rules.md  # Main-VLM reflex authoring contract
-    ├── backends/                    # Async OpenAI-compatible & Responses API model clients
-    ├── vista_runtime/               # Visual-memory & structured note-keeping runtime
-    └── benchmarks/
-        ├── seeded_env.py            # Deterministic episode seeding wrapper
-        ├── overlay_installer.py     # Multi-benchmark GameWorld adapter installer
-        ├── overlays/                # Adapters & catalogs for GameWorld, AIGS, OGA, ARC-3, RoboDojo
-        └── robodojo/                # HTTP simulation bridge for RoboDojo / Isaac Sim
+├── src/vicor/
+│   ├── cli.py                       # `vicor` CLI (`run`, `list-tasks`, `install-overlays`)
+│   ├── core/
+│   │   ├── vista_reflex.py          # Main VLM session, visual history & `deploy_reflex` tool bindings
+│   │   ├── coordinator.py           # Concurrent observation, main-VLM, reflex & evaluator loop
+│   │   ├── actions.py               # Priority-aware real-time input & lease arbiter
+│   │   ├── streams.py               # Continuous frame capture ring buffer & event ledger
+│   │   ├── prompts/reflex_rules.md  # Main-VLM declarative reflex authoring contract
+│   │   └── reflex/                  # Modular declarative visual reflex engine
+│   │       ├── contracts.py         # Frozen value objects, enums, invariants & Protocols
+│   │       ├── config.py            # Layered Reflex/Sandbox/Ablation config & canonical manifest
+│   │       ├── rules.py             # Declarative schema compiler, `CandidateFilter` & legacy migration
+│   │       ├── detector.py          # Template, appearance & motion detectors
+│   │       ├── tracker.py           # Cross-frame velocity & TTC estimation
+│   │       ├── rendering.py         # Motion-annotated visual evidence rendering
+│   │       ├── decision.py          # Strict fast-VLM single-line parser & provider adapter
+│   │       ├── ipc.py               # Double-buffered file-backed mmap & length-prefixed JSON IPC
+│   │       ├── worker.py            # Isolated worker entrypoint (zero HTTP client imports)
+│   │       ├── sandbox.py           # `ProcessRuleSandbox` & `DockerRuleSandbox` lifecycle/watchdog
+│   │       ├── store.py             # Single-writer content-addressed store & atomic `StatusWriter`
+│   │       └── runtime.py           # `ReflexRuntime`, `ExecutionGate` & transactional deployment
+│   ├── backends/                    # Async OpenAI-compatible & Responses API model clients
+│   ├── vista_runtime/               # Visual-memory & structured note-keeping runtime
+│   └── benchmarks/
+│       ├── seeded_env.py            # Deterministic episode seeding wrapper
+│       ├── overlay_installer.py     # Multi-benchmark GameWorld adapter installer
+│       ├── overlays/                # Adapters & catalogs for GameWorld, AIGS, OGA, ARC-3, RoboDojo
+│       └── robodojo/                # HTTP simulation bridge for RoboDojo / Isaac Sim
+├── robodojo_rua/                    # RoboDojo RUA bridge & integration tests
+└── tests/
+    └── test_reflex_architecture.py  # End-to-end architecture, sandbox, rollback & replay tests
 ```
 
 ## Citation
