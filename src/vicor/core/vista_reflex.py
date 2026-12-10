@@ -47,7 +47,7 @@ from ..backends.conversation import (
     project_tool_schemas,
 )
 from .coordinator import VisualReflexCoordinator
-from .visual_reflex import TRIGGER_CONTRACT
+from .reflex import DEPLOY_REFLEX_SCHEMA, crop_png_to_binding_entry
 
 PROMPT_EXTENSION_FILE = Path(__file__).resolve().parent / "prompts/reflex_rules.md"
 READY_STATUS = 'The native game is ready for your first keyboard or mouse input.'
@@ -83,59 +83,35 @@ def bind_reflex_images(context, selections):
         raise ValueError('images must map names to visual references')
     images = {}
     for name, selection in selections.items():
-        if "event" not in selection:
-            event, moment = context._reference(context.current.observations[0])
-            selection = {"event": event, "moment": moment, **selection}
-        reference, visual = context._select(selection)
-        number, _ = context._sources[visual.source_id]
-        # Reuse VISTA's original-pixel region semantics, without inspect's enlargement.
-        x, y, width, height = context._with_view_size(
-            {'turn': number}, 0,
-            lambda _, __: context._inspection_region(selection.get('region')))
-        with Image.open(io.BytesIO(visual.data)) as source:
-            crop = source.convert('RGB').crop((x, y, x + width, y + height))
-        encoded = io.BytesIO()
-        crop.save(encoded, format='PNG')
-        images[name] = {**reference,
-                       'region': {'x': x, 'y': y, 'width': width, 'height': height},
-                       'width': width, 'height': height,
-                       'png_base64': base64.b64encode(encoded.getvalue()).decode('ascii')}
+        images[name] = resolve_vista_image_entry(context, name, selection)
     return images
 
 
+def resolve_vista_image_entry(context, name, selection):
+    """Resolve one VISTA visual reference into a canonical schema-compliant image binding entry."""
+    if not isinstance(selection, dict):
+        raise ValueError(f'Image binding {name!r} must be a mapping')
+    if "event" not in selection:
+        event, moment = context._reference(context.current.observations[0])
+        selection = {"event": event, "moment": moment, **selection}
+    reference, visual = context._select(selection)
+    number, _ = context._sources[visual.source_id]
+    x, y, width, height = context._with_view_size(
+        {'turn': number}, 0,
+        lambda _, __: context._inspection_region(selection.get('region')))
+    return crop_png_to_binding_entry(
+        visual.data,
+        region={'x': x, 'y': y, 'width': width, 'height': height},
+        metadata=reference,
+    )
+
+
 def tool_specs(engine_mode):
-    word={'type':'string'}
-    registration_properties={
-        'images':{'type':'object',
-                  'description':'Bind named RGB crops from your current observation or visual history. Regions use original-image pixels. Python reads api.images[name] for matching or tracking, and the fast visual model sees the same examples. Omit to retain existing images; a supplied mapping replaces them.',
-                  'additionalProperties':{
-                      'type':'object','additionalProperties':False,
-                      'properties':{
-                          'event':{'type':'integer','minimum':0,
-                                   'description':'Source event; omit for the image in your current observation.'},
-                          'moment':{'type':'integer','minimum':0,
-                                    'description':'Observation within the event; omit for the final observation.'},
-                          'view':{'type':'string',
-                                  'description':'View name; required only for an observation with multiple views.'},
-                          'region':{'type':'object','additionalProperties':False,
-                                    'properties':{'x':{'type':'integer','minimum':0},
-                                                  'y':{'type':'integer','minimum':0},
-                                                  'width':{'type':'integer','minimum':1},
-                                                  'height':{'type':'integer','minimum':1}},
-                                    'required':['x','y','width','height']}},
-                      'required':[]}},
-        'trigger_py':{
-            'type':'string',
-            'description':TRIGGER_CONTRACT,
-        },
-        'edits':{'type':'array',
-                 'description':'Apply exact old/new text replacements to the current program in order. Each old fragment identifies one occurrence.',
-                 'items':{'type':'object','additionalProperties':False,
-                          'properties':{'old':word,'new':word},'required':['old','new']}},
-    }
     names=[
-      ('set_reflex', 'Set or update a reflex rule for fast, repetitive visual reactions during active gameplay (`await api.run_rules(rules)`). Bind reference crops from an observed gameplay frame in `images` and use `"prompt"` to describe the action when a target is in range. Omitted code and images are retained.',
-       registration_properties,[]),
+      ('deploy_reflex',
+       'Deploy or update a declarative visual reflex card for fast, repetitive reactions during active gameplay. Bind reference crops from an observed gameplay frame in `images` and specify structured `rules` (`template`, `motion`, or `appearance`) with `action_prompt`. Omitted `images` are retained on update.',
+       DEPLOY_REFLEX_SCHEMA['properties'],
+       DEPLOY_REFLEX_SCHEMA['required']),
       ('drop_reflex', 'Remove the active reflex rule and return to direct control.',{},[]),
       ('list_reflexes','Let the game run for `seconds` while the active reflex operates, then observe the screen and recent reflex actions. Use 0 for an immediate view.',
        {'seconds':{'type':'number','minimum':0,'description':'Time to observe the running reflex in seconds.'}},['seconds']),
@@ -472,10 +448,12 @@ class VISTAReflexMain:
         if not isinstance(args,dict):
             return ToolReply('Invalid reflex arguments.',False)
         try:
-            if name=='set_reflex':
-                if 'images' in args:
-                    args = {**args, 'images': bind_reflex_images(self.runtime.context, args['images'])}
-                outcome=self.engine.set_reflex(PROGRAM_NAME,**args)
+            if name=='deploy_reflex':
+                outcome=await self.engine.deploy_reflex(
+                    args,
+                    default_name=PROGRAM_NAME,
+                    image_resolver=lambda k, entry: resolve_vista_image_entry(self.runtime.context, k, entry),
+                )
                 event=self.runtime.context.record_event(
                     ObservationBundle(()),
                     result=json.dumps({
@@ -570,11 +548,11 @@ class VISTAReflexMain:
         text += f'\nCurrent scene time: {frame.scene_time_s:.3f} s.'
         if self.engine.cards:
             card = next(iter(self.engine.cards.values()))
-            name = card['name']
+            name = card.name
             counts = self.engine.stats.get(name, {})
             decision = self.engine.state.get(name, {}).get('last_decision')
             info = {
-                'version': card['version'],
+                'version': card.version,
                 'queries': counts.get('query_count', 0),
                 'actions': counts.get('action_count', 0),
                 'nones': counts.get('none_count', 0),
@@ -786,10 +764,10 @@ class VISTAReflexMain:
                 for notice in notices:
                     if notice.get('event')=='native_episode_complete':
                         text.append(f"Attempt {notice['episode_index']} ended with status {notice['status']}; history event {notice['history_event']}.")
-                        if os.environ.get('VICOR_ADAPTIVE_LEAD', '1').strip().lower() not in ('0', 'false', 'no') and self.actions.clock_env is None and hasattr(self.engine, '_lead_s'):
+                        if self.engine.config.ablation.adaptive_lead and self.actions.clock_env is None and hasattr(self.engine, '_lead_s'):
                             _ls = self.engine._lead_s()
-                            text.append(f"Measured fast-reflex confirmation latency is ~{_ls:.2f}s (pred_x/pred_dx already project +{_ls:.2f}s ahead); trigger early enough (or use target['pred_dx']/target['ttc'] >= {_ls:.2f}s) so the action lands on time.")
-                        if (os.environ.get('VICOR_REFLEX_FALLBACK_HINT', '').strip().lower() in ('1', 'true', 'yes')
+                            text.append(f"Measured fast-reflex confirmation latency is ~{_ls:.2f}s; adjust candidate_gate distances so the action lands on time.")
+                        if (self.engine.config.ablation.fallback_hint
                                 and notice.get('status') != 'success' and bool(self.engine.cards)):
                             text.append("If a reflex is not improving score or targets are hard to detect reliably, prefer drop_reflex and play directly with act instead of repeatedly re-tuning failing templates.")
                 self.events.add('vista_reflex_notices_delivered',
@@ -821,7 +799,7 @@ class VISTAReflexMain:
                 and "act" not in last_calls
                 and "list_reflexes" not in last_calls
                 and not self.conversation.checkpoint_pending
-                and (self.actions.clock_env is None or "set_reflex" in last_calls)
+                and (self.actions.clock_env is None or "deploy_reflex" in last_calls)
             )
             if should_auto_obs:
                 self.actions.main_busy = False

@@ -12,6 +12,7 @@ import sys
 from pathlib import Path
 
 from vicor.benchmarks.overlay_installer import install_overlays
+from vicor.core.reflex import ReflexConfig, atomic_write_text
 from vicor.core.session_context import DEFAULT_LONG_CONTEXT_TRIGGER_TOKENS
 
 
@@ -68,9 +69,18 @@ async def _run_agent(args: argparse.Namespace) -> dict:
     reflex_endpoint = args.reflex_endpoint or os.environ.get("VICOR_REFLEX_ENDPOINT") or args.endpoint
     reflex_model = args.reflex_model or os.environ.get("VICOR_REFLEX_MODEL") or args.model
 
-    VISTAReflexCoordinator.reflex_mode = args.mode
-    VISTAReflexCoordinator.reflex_endpoint = reflex_endpoint
-    VISTAReflexCoordinator.reflex_model_name = reflex_model
+    reflex_config = ReflexConfig.from_env(
+        os.environ,
+        endpoint=reflex_endpoint,
+        model=reflex_model,
+        mode=args.mode,
+        cli_overrides={
+            "sandbox_backend": args.sandbox_backend,
+            "injected_delay_s": args.inject_reflex_delay_s,
+            **({"api_slot_dir": args.api_slot_dir} if args.api_slot_dir else {}),
+            "api_slot_limit": args.api_slot_limit,
+        },
+    )
     VISTAReflexCoordinator.baseline_style = "vista"
 
     config = build_runtime_config(f"{args.game}+{args.task}+qwen3.5-35b-a3b-cua")
@@ -86,7 +96,9 @@ async def _run_agent(args: argparse.Namespace) -> dict:
     run_cfg["resolved_gameworld_root"] = str(gw_root)
     run_cfg["resolved_reflex_endpoint"] = reflex_endpoint
     run_cfg["resolved_reflex_model"] = reflex_model
-    (output / "config.json").write_text(json.dumps(run_cfg, ensure_ascii=False, indent=2), encoding="utf-8")
+    run_cfg["initial_reflex_manifest"] = reflex_config.manifest()
+    run_cfg["runtime_reflex_manifest_path"] = str(output / "library" / "reflex_artifacts" / "reflex_manifest.json")
+    atomic_write_text(output / "config.json", json.dumps(run_cfg, ensure_ascii=False, indent=2) + "\n")
 
     env = SeededGameEnv(config, headless=not args.headed, port=args.port)
     coordinator = VISTAReflexCoordinator(
@@ -109,6 +121,7 @@ async def _run_agent(args: argparse.Namespace) -> dict:
         codex_auth=args.codex_auth,
         api_slot_dir=args.api_slot_dir,
         api_slot_limit=args.api_slot_limit,
+        reflex_config=reflex_config,
     )
     summary = await coordinator.run()
     print("VICOR_RUN_COMPLETED", json.dumps(summary, ensure_ascii=False), flush=True)
@@ -203,6 +216,13 @@ def build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--codex-auth", default=None)
     run_p.add_argument("--api-slot-dir", default=None)
     run_p.add_argument("--api-slot-limit", type=int, default=2)
+    run_p.add_argument("--inject-reflex-delay-s", type=float, default=0.0, help="Artificial post-inference delay (s) for reflex latency sensitivity analysis")
+    run_p.add_argument(
+        "--sandbox-backend",
+        choices=["process", "docker"],
+        default="process",
+        help="Isolation backend for the visual detection worker (default: process)",
+    )
     run_p.add_argument("--tokenizer-file", default=None)
     run_p.add_argument("--compaction-threshold", type=int, default=DEFAULT_LONG_CONTEXT_TRIGGER_TOKENS)
     run_p.add_argument("--gameworld-root", default=None, help="Path to GameWorld checkout (or set $VICOR_GAMEWORLD_ROOT)")

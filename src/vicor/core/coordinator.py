@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import copy
 import io
 import json
@@ -13,12 +14,18 @@ from ..backends.model_client import MAIN_GAME_TOOLS, TEXT, NUMBER, tool
 from .roles import build_gameworld_role_profile, resolve_semantic_action
 from .session_context import DEFAULT_LONG_CONTEXT_TRIGGER_TOKENS, SessionContext
 from .streams import Events, FrameStream
-from .visual_reflex import TRIGGER_CONTRACT, VisualReflexEngine
+from .reflex import (
+    DEPLOY_REFLEX_SCHEMA,
+    ReflexConfig,
+    ReflexRuntime,
+    atomic_write_text,
+    crop_png_to_binding_entry,
+)
 from .archive import VisualArchive
 
 
 INPUT_TOOLS = {'act', 'press', 'press_keys', 'press_sequence', 'click', 'click_grid', 'wait'}
-INTERMISSION_TOOLS = {'set_reflex', 'drop_reflex', 'list_reflexes', 'restore_best_reflexes',
+INTERMISSION_TOOLS = {'deploy_reflex', 'drop_reflex', 'list_reflexes', 'restore_best_reflexes',
                       'inspect', 'read_pixels', 'visual_history', 'write_note',
                       'get_action_history'}
 
@@ -84,19 +91,10 @@ class VisualReflexMain:
             common += (
                 'You write/update self-triggered reflex memory yourself; '
                 'there is no apprentice or coding subagent. '
-                + ('Use set_reflex(name, trigger_py, memory_40w, direct_action), '
-                   'where a Python trigger immediately executes the selected native direct_action. '
-                   'There is NO GPU0 fast-model decision in this Python-only baseline. '
-                   if self.engine.mode == 'pure-python' else
-                   'Use set_reflex(name, trigger_py, memory_40w). GPU0 runs the '
-                   'SAME underlying model as you, with the same visual and game-understanding '
-                   'capability, merely in fast no-thinking mode. It receives the GameWorld rules, '
-                   'the complete scene, and ALL legal native actions plus NONE. '
-                   'Trust it to make rapid decisions, including rejecting false alerts with NONE; '
-                   'actively publish and improve reflexes rather than deferring useful ideas '
-                   'because you fear it might choose a wrong direction. ')
+                'Use deploy_reflex(name, images, rules, memory) to publish declarative visual reflex rules '
+                '(`template`, `motion`, or `appearance`) evaluated in an isolated detection worker. '
+                'The fast visual responder receives numbered candidate overlays and chooses a native action or NONE. '
                 + 'You remain responsible for long-horizon strategy and can still act directly. '
-                + TRIGGER_CONTRACT + ' '
                 'RED BOX marks the object/region that Python actually matched, never a fixed hand-drawn ROI. '
                 'MOTION GHOST is a faint 30%-opacity trace of pixels around 0.25s earlier: '
                 'the shift toward solid pixels suggests motion direction/speed and vertical movement can reveal '
@@ -106,12 +104,12 @@ class VisualReflexMain:
                    'executable GameWorld actions plus NONE; a NONE is silent with ZERO cooldown. '
                    'A real reflex action briefly takes priority without suppressing later sampling '
                    'or cancelling subsequent main commands; only one GPU0 inference runs at once. ')
-                + 'Use inspect/read_pixels to study images before writing check; registration returns a '
+                + 'Use inspect/read_pixels to study images before deploying reflex rules; registration returns a '
                 'dry-run full-scene preview, including match boxes if currently triggered. '
                 'Continue to control the game directly for planning and normal actions. '
                 'After each native round, there is a dedicated intermission BEFORE the next game starts: '
                 'you receive the official score/target and five pre-terminal frames; '
-                'reflect on repeated failures and publish, debug, update, or drop reflex code there. '
+                'reflect on repeated failures and publish, update, or drop declarative reflex rules via deploy_reflex there. '
                 'Do not settle for writing strategy notes without taking useful learning actions. '
             )
         if self.engine.mode == 'pure-python':
@@ -163,13 +161,10 @@ class VisualReflexMain:
                  {'name': {'type': 'string', 'enum': ['GUIDE.md', 'WORKING.md']}, 'content': TEXT}, ('name', 'content')),
         ]
         if self.engine.mode != 'pure-vlm':
-            tools += [tool('set_reflex', 'Create or revise a visual reflex. ' + TRIGGER_CONTRACT
-                            + ' The fast instance reads the marked full scene, confirms the learned cue '
-                            'and chooses one native response or NONE.',
-                           {'name': TEXT,
-                            'trigger_py': TEXT, 'memory_40w': TEXT,
-                            **({'direct_action': TEXT} if self.engine.mode == 'pure-python' else {})},
-                           ('name', 'trigger_py', 'memory_40w')),
+            tools += [tool('deploy_reflex',
+                           'Create or revise a declarative visual reflex card (`template`, `motion`, or `appearance` rules).',
+                           DEPLOY_REFLEX_SCHEMA['properties'],
+                           tuple(DEPLOY_REFLEX_SCHEMA['required'])),
                       tool('drop_reflex', 'Remove a harmful or obsolete card immediately.', {'name': TEXT}, ('name',)),
                       tool('list_reflexes', 'Inspect installed cards and actual trigger/action/NONE counters.')]
             if self.engine.bank_enabled:
@@ -193,14 +188,25 @@ class VisualReflexMain:
             messages, options, role='main', max_tokens=4096, effort=self.effort)
 
     async def _tool(self, name, args, frame, epoch):
-        if name == 'set_reflex':
-            result = self.engine.set_reflex(**args)
-            # In an intermission, preview against the last *playing* frame,
-            # not the GAME OVER overlay. During play this is the same frame.
-            image, preview = await asyncio.to_thread(self.engine.preview, args['name'], frame)
+        if name == 'deploy_reflex':
+            def _resolve_coord_image(img_name, entry):
+                if 'frame_id' in entry and entry['frame_id'] is not None:
+                    rec = self.archive.frames()[int(entry['frame_id'])]
+                    raw_bytes = Path(rec['saved_path']).read_bytes()
+                else:
+                    raw_bytes = frame.image
+                return crop_png_to_binding_entry(
+                    raw_bytes,
+                    region=entry.get('region'),
+                    metadata=entry,
+                )
+
+            result = await self.engine.deploy_reflex(args, image_resolver=_resolve_coord_image)
+            card_name = result['name']
+            image, preview = await self.engine.preview(card_name, frame)
             self.archive.pending_images.append((
-                {'rule': args['name'], 'purpose': 'GPU0 full-scene 640x360 preview: '
-                 'red boxes are the actual Python check() matches; ghost shows ~0.25s past motion',
+                {'rule': card_name, 'purpose': 'Fast-reflex candidate preview: '
+                 'red boxes are isolated worker detections; trail/arrow shows estimated motion',
                  'hit_boxes': preview['match_boxes'], 'dry_run_error': preview['dry_run_error'],
                  'size': [640, 360]},
                 image))
@@ -300,8 +306,8 @@ class VisualReflexMain:
         state = {'episode_id': frame.episode_id, 'frame_id': frame.frame_id, 'phase': frame.phase,
                  'captured_at_monotonic': frame.timestamp, 'recent_actual_inputs': recent,
                  'notes': self.archive.notes(),
-                 'installed_reflexes': [{'name': name, 'version': row['version'],
-                                        'trigger': 'check(frame,prev_frame,state)'}
+                 'installed_reflexes': [{'name': name, 'version': row.version,
+                                        'rules': [r.name for r in row.rules]}
                                        for name, row in self.engine.cards.items()],
                  'reflex_receipts': notices[-3:], 'native_completed_round_reviews': reviews}
         self.events.add('main_context', frame_id=frame.frame_id, episode_id=frame.episode_id,
@@ -353,7 +359,7 @@ class VisualReflexMain:
                     'There are no executable reflexes in this method.'
                     if self.engine.mode == 'pure-vlm' else
                     'Reflect on failed/successful reactions and ACT by publishing, '
-                    'modifying or debugging useful reflexes via set_reflex or related tools. '
+                    'updating or dropping declarative reflexes via deploy_reflex or related tools. '
                     'GPU0 has the same underlying model as you; trust it to choose a native '
                     'action or NONE. Examine actual hit boxes, not a fixed search strip.')
                 note += '\n[DEDICATED BETWEEN-ROUND LEARNING REVIEW]\n' + json.dumps({
@@ -361,7 +367,7 @@ class VisualReflexMain:
                     'episode_id': record['episode_id'],
                     'score_and_official_result': self._review_score(record),
                     'current_reflexes': [
-                        {'name': name, 'version': card['version']}
+                        {'name': name, 'version': card.version}
                         for name, card in self.engine.cards.items()
                     ],
                     'reflex_statistics': review.get('reflex_statistics', {}),
@@ -401,7 +407,7 @@ class VisualReflexMain:
                                       'reason': 'no_physical_controls_during_review'}
                         else:
                             answer = await self._tool(name, args, observation, self.actions.epoch)
-                            if name in {'set_reflex', 'drop_reflex', 'restore_best_reflexes'} and (
+                            if name in {'deploy_reflex', 'drop_reflex', 'restore_best_reflexes'} and (
                                     answer.get('status') in {'registered', 'dropped', 'restored'}):
                                 changes += 1
                     except (ValueError, KeyError, TypeError, IndexError) as exc:
@@ -513,6 +519,7 @@ class BaseCoordinator:
         codex_auth: str | Path | None = None,
         api_slot_dir: str | Path | None = None,
         api_slot_limit: int = 2,
+        reflex_config: ReflexConfig | None = None,
         **_unused_kwargs,
     ) -> None:
         self.env, self.config = env, config
@@ -529,6 +536,7 @@ class BaseCoordinator:
         self.keep_playing = keep_playing
         self.single_attempt = single_attempt
         self.experiment_episode_limit = getattr(config, "experiment_episode_limit", None)
+        self.reflex_config = reflex_config
         self.events = Events(self.output)
         self.model = ModelClient(
             endpoint,
@@ -713,11 +721,20 @@ class VisualReflexCoordinator(BaseCoordinator):
             self.frames = FrameStream(self.env, self.events, self.fps, screenshot_every=self.screenshot_every)
             tasks.append(asyncio.create_task(self.frames.run(), name='frames'))
             await self.frames.next()
-            self.engine = VisualReflexEngine(self.frames, self.actions, self.events,
-                                             self.role_profile.semantic, self.role_profile.specs,
-                                             self.library_path, endpoint=self.reflex_endpoint,
-                                             model=self.reflex_model_name, mode=self.reflex_mode,
-                                             bank_enabled=self.reflex_mode not in {'no-bank', 'pure-vlm'})
+            resolved_reflex_cfg = self.reflex_config or ReflexConfig(
+                enabled=self.reflex_mode != 'pure-vlm',
+                mode=self.reflex_mode,
+                endpoint=self.reflex_endpoint,
+                model=self.reflex_model_name,
+                bank_enabled=self.reflex_mode not in {'no-bank', 'pure-vlm'},
+            )
+            self.engine = ReflexRuntime(
+                resolved_reflex_cfg,
+                self.frames,
+                self.actions,
+                self.events,
+                self.library_path,
+            )
             self.main = self.main_class(self.model, self.frames, self.actions, self.engine,
                                          self.events, self.role_profile, self.instruction,
                                          self.tokenizer_file, self.main_effort, self.main_compaction_threshold,
@@ -801,8 +818,7 @@ class VisualReflexCoordinator(BaseCoordinator):
                        'none_count': sum(r['event'] == 'reflex_response' and r['output'] == 'NONE' for r in rows),
                        'escalate_count': sum(r['event'] == 'reflex_escalated' for r in rows)}
             summary_path = self.output / 'summary.json'
-            summary_path.with_suffix('.tmp').write_text(json.dumps(summary, ensure_ascii=False, indent=2))
-            summary_path.with_suffix('.tmp').replace(summary_path)
+            atomic_write_text(summary_path, json.dumps(summary, ensure_ascii=False, indent=2))
             self.evaluation_file.close()
             self.events.close()
         if failure:

@@ -1,0 +1,78 @@
+"""ViCoR declarative visual reflex package."""
+
+from .config import AblationConfig, ReflexConfig, SandboxConfig
+from .contracts import (
+    Box,
+    CandidateFilter,
+    DecisionStatus,
+    DetectionBatch,
+    DetectionMode,
+    EvidenceFrame,
+    EvidenceKind,
+    FrameDescriptor,
+    ImageBinding,
+    ParsedReflexOutput,
+    ReflexCard,
+    ReflexDecision,
+    ReflexEvent,
+    RotationMode,
+    RuleSandbox,
+    SandboxBackend,
+    TriggerCandidate,
+    TriggerRule,
+    VisualMode,
+)
+from .decision import build_reflex_prompt, evaluate_reflex_decision, normalize_provider_text, parse_reflex_output
+from .rules import (
+    DEPLOY_REFLEX_SCHEMA,
+    apply_candidate_filter,
+    compile_reflex_card,
+    crop_png_to_binding_entry,
+    migrate_legacy_card_dict,
+)
+from .runtime import ExecutionGate, ReflexRuntime
+from .sandbox import DockerRuleSandbox, ProcessRuleSandbox, create_rule_sandbox
+from .store import FileReflexArtifactStore, StatusWriter, atomic_write_bytes, atomic_write_text
+
+__all__ = [
+    "AblationConfig",
+    "Box",
+    "CandidateFilter",
+    "DEPLOY_REFLEX_SCHEMA",
+    "DecisionStatus",
+    "DetectionBatch",
+    "DetectionMode",
+    "DockerRuleSandbox",
+    "EvidenceFrame",
+    "EvidenceKind",
+    "ExecutionGate",
+    "FileReflexArtifactStore",
+    "FrameDescriptor",
+    "ImageBinding",
+    "ParsedReflexOutput",
+    "ProcessRuleSandbox",
+    "ReflexCard",
+    "ReflexConfig",
+    "ReflexDecision",
+    "ReflexEvent",
+    "ReflexRuntime",
+    "RotationMode",
+    "RuleSandbox",
+    "SandboxBackend",
+    "SandboxConfig",
+    "StatusWriter",
+    "TriggerCandidate",
+    "TriggerRule",
+    "VisualMode",
+    "apply_candidate_filter",
+    "atomic_write_bytes",
+    "atomic_write_text",
+    "build_reflex_prompt",
+    "compile_reflex_card",
+    "create_rule_sandbox",
+    "crop_png_to_binding_entry",
+    "evaluate_reflex_decision",
+    "migrate_legacy_card_dict",
+    "normalize_provider_text",
+    "parse_reflex_output",
+]

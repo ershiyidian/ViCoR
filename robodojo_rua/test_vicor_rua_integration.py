@@ -118,18 +118,12 @@ def test_1_game_agent_zero_intrusion() -> None:
     ).stdout.strip()
     assert diff == "", f"src/ must have zero uncommitted edits, got: {diff}"
 
-    from types import SimpleNamespace
+    from vicor.core.reflex import ReflexConfig, ReflexRuntime
     from vicor_rua.reflex_bridge import _render_reflex_image
-    try:
-        from vicor.core.visual_reflex import VisualReflexEngine
-        from vicor.core.vista_reflex import compact_thresholds_for_context
-        assert compact_thresholds_for_context(131072, source="model_context_131k").normal_auto_compact_limit == 59072
-        eng = object.__new__(VisualReflexEngine)
-        eng.actions = SimpleNamespace(clock_env=object())
-        eng._rtt_ema_s = 0.45
-        assert eng._lead_s() == 0.0
-    except ModuleNotFoundError:
-        pass
+
+    cfg = ReflexConfig()
+    assert cfg.enabled is True
+    assert hasattr(ReflexRuntime, "deploy_reflex")
 
     canvas = np.full((240, 320, 3), 40, dtype=np.uint8)
     png0, _ = _render_reflex_image(

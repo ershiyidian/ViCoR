@@ -1,7 +1,7 @@
 """ViCoR Event-Triggered 3D Visual Reflex Layer for RoboDojo (`vicor_rua.reflex_bridge`).
 
-Directly reuses ViCoR's core detector (`vicor.core.trigger_template._detect`) and
-motion-annotated local crop renderer (`vicor.core.visual_reflex._render_reflex_image`)
+Directly reuses ViCoR's modular core detector (`vicor.core.reflex.detector`) and
+motion-annotated local crop renderer (`vicor.core.reflex.rendering`)
 while projecting verified 2D reflex triggers into calibrated 3D ARX-X5 actions
 through `uni-robot-agent`'s `Session` tools.
 """
@@ -23,63 +23,52 @@ import httpx
 import numpy as np
 from PIL import Image, ImageDraw
 
-from vicor.core.trigger_template import _detect
-try:
-    from vicor.core.visual_reflex import _render_reflex_image
-except ModuleNotFoundError:
-    # Fallback when running inside standalone RoboDojo/Isaac Python where GameWorld `catalog` is not installed.
-    import os as _os
+from vicor.core.reflex.contracts import Box, DetectionMode, TriggerCandidate, TriggerRule, VisualMode, _thaw_value
+from vicor.core.reflex.detector import FrameMotionModel, detect_rule
+from vicor.core.reflex.rendering import render_reflex_evidence
+from vicor.core.reflex.tracker import CandidateTracker
 
-    def _render_reflex_image(current, boxes, *, scene=False, meta=None):
-        if scene:
-            boxes = []
-        current = np.asarray(current, dtype=np.uint8)
-        sh, sw = current.shape[:2]
-        left, top, right, bottom = 0, 0, sw, sh
-        by_box = (meta or {}).get("by_box") or {}
-        _raw_lead = (meta or {}).get("lead_s")
-        lead_s = 0.20 if _raw_lead is None else float(_raw_lead)
-        if boxes and not scene:
-            x0, y0 = min(x for x, y, w, h in boxes), min(y for x, y, w, h in boxes)
-            x1, y1 = max(x + w for x, y, w, h in boxes), max(y + h for x, y, w, h in boxes)
-            margin = max(160, x1 - x0, y1 - y0)
-            left, top = max(0, x0 - margin), max(0, y0 - margin)
-            right, bottom = min(sw, x1 + margin), min(sh, y1 + margin)
-        crop = current[top:bottom, left:right].copy()
-        h, w = crop.shape[:2]
-        crop_sz = int(_os.environ.get("VICOR_REFLEX_CROP_SIZE", "168") or "168")
-        scale = min(1.0, crop_sz / max(1, w), crop_sz / max(1, h))
-        pil = Image.fromarray(crop)
-        if scale < 1.0:
-            pil = pil.resize((max(1, round(w * scale)), max(1, round(h * scale))), Image.Resampling.BILINEAR)
-        draw = ImageDraw.Draw(pil)
 
-        def _pt(sx, sy):
-            return (round((sx - left) * pil.width / max(1, w)), round((sy - top) * pil.height / max(1, h)))
-
-        for idx, (bx, by, bw, bh) in enumerate(boxes, 1):
-            p0, p1 = _pt(bx, by), _pt(bx + bw, by + bh)
-            g = by_box.get((int(bx), int(by), int(bw), int(bh)))
-            if g and lead_s > 1e-3:
-                vx, vy = float(g.get("vx", 0.0) or 0.0), float(g.get("vy", 0.0) or 0.0)
-                if math.hypot(vx, vy) >= 20.0:
-                    cx, cy = bx + 0.5 * bw, by + 0.5 * bh
-                    px, py = cx + vx * lead_s, cy + vy * lead_s
-                    q0, q1 = _pt(px - 0.5 * bw, py - 0.5 * bh), _pt(px + 0.5 * bw, py + 0.5 * bh)
-                    draw.rectangle((q0[0], q0[1], max(q0[0], q1[0]), max(q0[1], q1[1])), outline=(0, 220, 255), width=1)
-                    sc, sp = _pt(cx, cy), _pt(px, py)
-                    draw.line((sc[0], sc[1], sp[0], sp[1]), fill=(255, 230, 0), width=2)
-            draw.rectangle((p0[0] - 2, p0[1] - 2, max(p0[0], p1[0]) + 2, max(p0[1], p1[1]) + 2), outline=(220, 32, 32), width=2)
-            draw.text((max(0, p0[0] - 2), max(0, p0[1] - 14)), str(idx), fill=(255, 255, 255))
-        buf = io.BytesIO()
-        pil.save(buf, format="PNG", optimize=False)
-        return buf.getvalue(), {"region": {"x": left, "y": top, "width": right - left, "height": bottom - top}}
+def _render_reflex_image(current, boxes, *, scene=False, meta=None):
+    """Compatibility wrapper around `vicor.core.reflex.rendering.render_reflex_evidence`."""
+    rgb = np.asarray(current, dtype=np.uint8)
+    meta_dict = meta or {}
+    by_box = meta_dict.get("by_box") or {}
+    raw_lead = meta_dict.get("lead_s")
+    lead_s = 0.20 if raw_lead is None else float(raw_lead)
+    vis_mode_raw = str(meta_dict.get("vis_mode") or "trail_ttc")
+    vis_mode = VisualMode(vis_mode_raw) if vis_mode_raw in {m.value for m in VisualMode} else VisualMode.TRAIL_TTC
+    cands: list[TriggerCandidate] = []
+    if not scene:
+        for bx, by, bw, bh in boxes:
+            g = by_box.get((int(bx), int(by), int(bw), int(bh))) or {}
+            cands.append(
+                TriggerCandidate(
+                    rule_name="rua",
+                    frame_id=1,
+                    box=Box(x=int(bx), y=int(by), width=int(bw), height=int(bh)),
+                    score=1.0,
+                    center_x=float(bx) + 0.5 * float(bw),
+                    center_y=float(by) + 0.5 * float(bh),
+                    velocity_x=float(g.get("vx", 0.0) or 0.0),
+                    velocity_y=float(g.get("vy", 0.0) or 0.0),
+                )
+            )
+    ev = render_reflex_evidence(
+        rgb,
+        tuple(cands),
+        frame_id=1,
+        episode_id="rua",
+        visual_mode=vis_mode,
+        lead_s=lead_s,
+    )
+    return ev.data, _thaw_value(ev.transform)
 
 from .geometry_sandbox import GeometrySandbox
 
 
 class FrameStreamTracker:
-    """Maintains per-camera grayscale, background EMA, frame diff, and track state for `_detect`."""
+    """Maintains per-camera motion model and candidate tracker."""
 
     def __init__(self, dt_s: float = 0.04) -> None:
         self.dt_s = float(dt_s)
@@ -87,38 +76,34 @@ class FrameStreamTracker:
 
     def push_frame(self, camera: str, rgb: np.ndarray, *, timestamp_s: float | None = None) -> dict[str, Any]:
         rgb_u8 = np.asarray(rgb, dtype=np.uint8)
-        gray = cv2.cvtColor(rgb_u8, cv2.COLOR_RGB2GRAY)
         now = float(timestamp_s) if timestamp_s is not None else time.monotonic()
         st = self._streams.get(camera)
-        if st is None or st["gray"].shape != gray.shape:
+        h, w = rgb_u8.shape[:2]
+        if st is None or st["shape"] != (h, w):
+            motion_model = FrameMotionModel()
+            tracker = CandidateTracker()
             st = {
-                "frame": rgb_u8,
-                "gray": gray,
-                "bg_f": gray.astype(np.float32),
-                "dprev": np.zeros_like(gray),
-                "dbg": np.zeros_like(gray),
-                "idx": 1,
-                "ts": now,
-                "dt": self.dt_s,
-                "tracks": {},
-                "ntid": 1,
+                "shape": (h, w),
+                "motion": motion_model,
+                "tracker": tracker,
+                "idx": 0,
+                "ts": now - self.dt_s,
             }
             self._streams[camera] = st
-            return st
 
-        prev_gray = st["gray"]
-        dt = max(1e-3, now - st["ts"]) if now > st["ts"] else self.dt_s
-        dprev = cv2.absdiff(gray, prev_gray)
-        bg_u8 = np.clip(st["bg_f"], 0, 255).astype(np.uint8)
-        dbg = cv2.absdiff(gray, bg_u8)
-        cv2.accumulateWeighted(gray.astype(np.float32), st["bg_f"], 0.08)
+        gray, dprev, dbg, frame_count = st["motion"].update(rgb_u8)
+        idx = int(st["idx"]) + 1
+        monotonic_ns = int(round(now * 1e9))
+        dt = st["tracker"].begin_frame(frame_id=idx, episode_id=camera, width=w, height=h, monotonic_ns=monotonic_ns)
         st.update(
             frame=rgb_u8,
             gray=gray,
             dprev=dprev,
             dbg=dbg,
-            idx=int(st["idx"]) + 1,
+            frame_count=frame_count,
+            idx=idx,
             ts=now,
+            monotonic_ns=monotonic_ns,
             dt=dt,
         )
         return st
@@ -316,30 +301,31 @@ class ReflexBridge3D:
             "reflexes": {k: asdict(v) for k, v in self.reflexes.items()},
         }
 
-    def _build_detector_rule(self, spec: ReflexSpec3D) -> tuple[dict[str, Any], dict[str, np.ndarray]]:
-        lead_s = self.effective_lead_s()
+    def _build_detector_rule(self, spec: ReflexSpec3D) -> tuple[TriggerRule, dict[str, np.ndarray]]:
         images: dict[str, np.ndarray] = {}
         ref = self.reference_patches.get(spec.name)
         if ref is not None:
             images["target"] = ref
         actual_mode = spec.mode
+        if actual_mode not in {"template", "motion", "appearance"}:
+            actual_mode = "motion"
         if actual_mode in {"appearance", "template"} and "target" not in images:
             actual_mode = "motion"
-        rule: dict[str, Any] = {
-            "name": spec.name,
-            "mode": actual_mode,
-            "space": "3d",
-            "dynamics": spec.dynamics,
-            "roi": tuple(spec.roi) if spec.roi is not None else None,
-            "threshold": spec.threshold,
-            "motion_thr": spec.motion_thr,
-            "lead_s": lead_s,
-            "max_k": 4,
-        }
-        if "target" in images:
-            rule["image"] = "target"
-        if spec.color_rgb is not None:
-            rule["color"] = tuple(spec.color_rgb)
+        roi_box = (
+            Box(x=int(spec.roi[0]), y=int(spec.roi[1]), width=int(spec.roi[2]), height=int(spec.roi[3]))
+            if spec.roi is not None
+            else None
+        )
+        rule = TriggerRule(
+            name=spec.name,
+            mode=DetectionMode(actual_mode),
+            target="target" if "target" in images else None,
+            roi=roi_box,
+            threshold=float(spec.threshold),
+            min_motion_score=float(spec.motion_thr) if spec.dynamics == "moving" else 0.0,
+            max_candidates=4,
+            action_prompt=spec.guidance_40w,
+        )
         return rule, images
 
     def _query_fast_vlm(
@@ -404,11 +390,36 @@ class ReflexBridge3D:
         spec = self.reflexes[name]
         trk = self.tracker.push_frame(spec.camera, rgb, timestamp_s=timestamp_s)
         rule, images = self._build_detector_rule(spec)
-        hits = _detect(rule, trk, images)
-        if not hits:
+        raw_dets = detect_rule(
+            rule,
+            trk["frame"],
+            trk["gray"],
+            trk["dprev"],
+            trk["dbg"],
+            trk["frame_count"],
+            images,
+        )
+        tracked = trk["tracker"].update_rule(
+            rule.name,
+            raw_dets,
+            frame_id=trk["idx"],
+            monotonic_ns=trk["monotonic_ns"],
+            dt_s=trk["dt"],
+        )
+        if not tracked:
             return {"triggered": False, "reason": "no_detector_hit", "frame_idx": trk["idx"]}
 
-        candidates = hits[:4]
+        candidates = [
+            {
+                "box": list(c.box.as_tuple()),
+                "cx": c.center_x,
+                "cy": c.center_y,
+                "vx": c.velocity_x,
+                "vy": c.velocity_y,
+                "score": c.score,
+            }
+            for c in tracked[:4]
+        ]
         boxes = [tuple(int(v) for v in c["box"]) for c in candidates]
         lead_s = self.effective_lead_s()
         by_box = {
